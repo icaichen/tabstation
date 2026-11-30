@@ -1,10 +1,22 @@
 import AppKit
 
+/// Root view that keeps QuickLook subviews synchronized with animated window frame transitions.
+private final class QuickLookRootView: NSView {
+    var onLayout: ((NSSize) -> Void)?
+
+    override func layout() {
+        super.layout()
+        onLayout?(bounds.size)
+    }
+}
+
 /// Apple-minimalist floating window preview triggered naturally when resting on a switcher icon
-/// while holding the modifier key. Dynamically sizes from real window aspect ratio and anchors
-/// cleanly above or below the switcher capsule without overlapping it.
+/// while holding the modifier key (or pinned via Space). Dynamically sizes from real window aspect
+/// ratio, paints cached/progressive frames instantaneously via CALayer.contents, and glides smoothly
+/// between icons without flashing blank.
 final class QuickLookPanel: NSPanel {
 
+    private let rootView = QuickLookRootView(frame: .zero)
     private let surfaceView = GlassSurfaceView(cornerRadius: 16)
 
     private let headerIconView = NSImageView()
@@ -18,7 +30,8 @@ final class QuickLookPanel: NSPanel {
         return label
     }()
 
-    private let imageView = NSImageView()
+    /// GPU-backed preview surface updated directly via `layer.contents = cgImage` (zero NSImage overhead).
+    private let previewSurface = NSView()
     private let fallbackContainer = NSView()
     private let fallbackIconView = NSImageView()
     private let fallbackTitleLabel: NSTextField = {
@@ -42,7 +55,8 @@ final class QuickLookPanel: NSPanel {
 
     private(set) var currentWindow: WindowInfo?
     private var captureGeneration: Int = 0
-    private var prewarmedImage: (id: CGWindowID, image: CGImage)?
+    private var isFallbackMode: Bool = false
+    private var currentCaptureTask: Task<Void, Never>?
 
     init() {
         super.init(
@@ -67,25 +81,28 @@ final class QuickLookPanel: NSPanel {
     }
 
     private func buildUI() {
-        let root = NSView(frame: .zero)
-        root.wantsLayer = true
-        contentView = root
+        rootView.wantsLayer = true
+        rootView.onLayout = { [weak self] size in
+            self?.layoutInternalSubviews(for: size)
+        }
+        contentView = rootView
 
         surfaceView.autoresizingMask = [.width, .height]
-        root.addSubview(surfaceView)
+        rootView.addSubview(surfaceView)
         let host = surfaceView.contentContainer
 
         headerIconView.imageScaling = .scaleProportionallyUpOrDown
         host.addSubview(headerIconView)
         host.addSubview(headerTitleLabel)
 
-        imageView.wantsLayer = true
-        imageView.layer?.cornerRadius = 10
-        imageView.layer?.cornerCurve = .continuous
-        imageView.layer?.masksToBounds = true
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.imageAlignment = .alignCenter
-        host.addSubview(imageView)
+        previewSurface.wantsLayer = true
+        previewSurface.layer?.cornerRadius = 10
+        previewSurface.layer?.cornerCurve = .continuous
+        previewSurface.layer?.masksToBounds = true
+        previewSurface.layer?.contentsGravity = .resizeAspect
+        previewSurface.layer?.magnificationFilter = .trilinear
+        previewSurface.layer?.minificationFilter = .trilinear
+        host.addSubview(previewSurface)
 
         fallbackContainer.isHidden = true
         fallbackIconView.imageScaling = .scaleProportionallyUpOrDown
@@ -96,7 +113,10 @@ final class QuickLookPanel: NSPanel {
     }
 
     func applyAppearancePreferences() {
-        appearance = AppearancePreferences.theme.nsAppearance
+        let targetAppearance = AppearancePreferences.theme.nsAppearance
+        if appearance !== targetAppearance {
+            appearance = targetAppearance
+        }
         surfaceView.applyAppearance()
     }
 
@@ -105,19 +125,78 @@ final class QuickLookPanel: NSPanel {
     /// Starts capturing the preview image silently before the dwell threshold completes
     /// so the screenshot appears instantaneously on frame 1 when the panel fades in.
     func prewarm(for window: WindowInfo, on screen: NSScreen) {
-        guard Permissions.screenRecordingGranted, window.id > 0, window.browserTab == nil else {
-            prewarmedImage = nil
+        if let tab = window.browserTab {
+            if TabPreviewCache.shared.cachedImage(for: tab, title: window.title) != nil {
+                if !(tab.isActiveTab && tab.parentWindowID > 0 && Permissions.screenRecordingGranted) {
+                    return
+                }
+            }
+            let maxPx = maxCapturePixelSize(for: window, on: screen)
+            Task.detached(priority: .userInitiated) {
+                if tab.isActiveTab && tab.parentWindowID > 0 && Permissions.screenRecordingGranted {
+                    if let cg = await ThumbnailService.shared.thumbnail(
+                        windowID: tab.parentWindowID,
+                        pixelSize: maxPx,
+                        tier: .preview
+                    ) {
+                        TabPreviewCache.shared.store(cg, for: tab, title: window.title)
+                    }
+                } else {
+                    _ = await TabPreviewCache.shared.loadImage(for: tab, title: window.title)
+                }
+            }
             return
         }
-        if prewarmedImage?.id == window.id { return }
+
+        guard Permissions.screenRecordingGranted, window.id > 0 else {
+            return
+        }
+        if let cached = ThumbnailService.shared.bestCachedImage(windowID: window.id, preferredTier: .preview),
+           cached.isPreferredTier && cached.isFresh {
+            return
+        }
 
         let targetID = window.id
         let maxPx = maxCapturePixelSize(for: window, on: screen)
-        Task { [weak self] in
-            let cg = await ThumbnailService.shared.thumbnail(windowID: targetID, pixelSize: maxPx, tier: .preview)
-            await MainActor.run {
-                guard let self, let cg else { return }
-                self.prewarmedImage = (targetID, cg)
+        Task.detached(priority: .userInitiated) {
+            await ThumbnailService.shared.prewarmWindow(windowID: targetID, pixelSize: maxPx, tier: .preview)
+        }
+    }
+
+    /// Prewarms adjacent windows (e.g. next/previous in the switcher) so stepping through
+    /// previews with Tab or hover hits memory cache immediately.
+    func prewarmNeighbors(_ windows: [WindowInfo], on screen: NSScreen) {
+        for window in windows {
+            if let tab = window.browserTab {
+                if TabPreviewCache.shared.cachedImage(for: tab, title: window.title) != nil {
+                    continue
+                }
+                let maxPx = maxCapturePixelSize(for: window, on: screen)
+                Task.detached(priority: .utility) {
+                    if tab.isActiveTab && tab.parentWindowID > 0 && Permissions.screenRecordingGranted {
+                        if let cg = await ThumbnailService.shared.thumbnail(
+                            windowID: tab.parentWindowID,
+                            pixelSize: maxPx,
+                            tier: .preview
+                        ) {
+                            TabPreviewCache.shared.store(cg, for: tab, title: window.title)
+                        }
+                    } else {
+                        _ = await TabPreviewCache.shared.loadImage(for: tab, title: window.title)
+                    }
+                }
+                continue
+            }
+
+            guard Permissions.screenRecordingGranted, window.id > 0 else { continue }
+            if let cached = ThumbnailService.shared.bestCachedImage(windowID: window.id, preferredTier: .preview),
+               cached.isPreferredTier && cached.isFresh {
+                continue
+            }
+            let targetID = window.id
+            let maxPx = maxCapturePixelSize(for: window, on: screen)
+            Task.detached(priority: .utility) {
+                await ThumbnailService.shared.prewarmWindow(windowID: targetID, pixelSize: maxPx, tier: .preview)
             }
         }
     }
@@ -130,14 +209,29 @@ final class QuickLookPanel: NSPanel {
     ) {
         applyAppearancePreferences()
         currentWindow = window
-        updateContent(for: window, on: screen, anchorRect: anchorRect, switcherFrame: switcherFrame)
+        let wasVisible = isVisible && alphaValue > 0.05
+        updateContent(
+            for: window,
+            on: screen,
+            anchorRect: anchorRect,
+            switcherFrame: switcherFrame,
+            animateFrame: wasVisible
+        )
 
-        alphaValue = 0
-        orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.12
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            self.animator().alphaValue = 1
+        if !wasVisible {
+            alphaValue = 0
+            orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.10
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.animator().alphaValue = 1
+            }
+        } else if alphaValue < 1.0 {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.08
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.animator().alphaValue = 1
+            }
         }
     }
 
@@ -148,34 +242,46 @@ final class QuickLookPanel: NSPanel {
         switcherFrame: NSRect
     ) {
         guard isVisible else { return }
-        applyAppearancePreferences()
         if currentWindow?.id == window.id && currentWindow?.pid == window.pid {
             return
         }
         currentWindow = window
-        updateContent(for: window, on: screen, anchorRect: anchorRect, switcherFrame: switcherFrame)
+        updateContent(
+            for: window,
+            on: screen,
+            anchorRect: anchorRect,
+            switcherFrame: switcherFrame,
+            animateFrame: true
+        )
     }
 
     /// Synchronous zero-delay removal when releasing the modifier key.
     func hideImmediately() {
         captureGeneration += 1
+        currentCaptureTask?.cancel()
+        currentCaptureTask = nil
         currentWindow = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         orderOut(nil)
+        alphaValue = 0
         CATransaction.commit()
         CATransaction.flush()
     }
 
     func hideAnimated() {
         captureGeneration += 1
+        let gen = captureGeneration
+        currentCaptureTask?.cancel()
+        currentCaptureTask = nil
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.09
+            context.duration = 0.08
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             self.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
-            self?.orderOut(nil)
-            self?.currentWindow = nil
+            guard let self, self.captureGeneration == gen else { return }
+            self.orderOut(nil)
+            self.currentWindow = nil
         })
     }
 
@@ -198,67 +304,218 @@ final class QuickLookPanel: NSPanel {
         for window: WindowInfo,
         on screen: NSScreen,
         anchorRect: NSRect?,
-        switcherFrame: NSRect
+        switcherFrame: NSRect,
+        animateFrame: Bool
     ) {
         captureGeneration += 1
         let gen = captureGeneration
+        currentCaptureTask?.cancel()
+        currentCaptureTask = nil
+
         let appIcon = IconCache.shared.icon(bundleID: window.bundleID, pid: window.pid)
         let displayTitle = resolvedTitle(for: window)
 
         headerIconView.image = appIcon
         headerTitleLabel.stringValue = displayTitle
 
-        // Non-capturable targets (windowless apps, virtual browser tabs, or missing permission)
+        // Browser tabs: show real live screenshot for active tabs, real cached screenshot
+        // (RAM or disk) for any previously visited tab, and clean info card only if never seen.
+        if let tab = window.browserTab {
+            let cachedRAM = TabPreviewCache.shared.cachedImage(for: tab, title: window.title)
+            let canCaptureActive = Permissions.screenRecordingGranted && tab.isActiveTab && tab.parentWindowID > 0
+            var hadPlaceholder = (cachedRAM != nil)
+
+            if let cachedRAM {
+                showImagePreview(
+                    cgImage: cachedRAM,
+                    for: window,
+                    on: screen,
+                    anchorRect: anchorRect,
+                    switcherFrame: switcherFrame,
+                    animateFrame: animateFrame
+                )
+                guard canCaptureActive else { return }
+            } else if canCaptureActive,
+                      let liveCached = ThumbnailService.shared.bestCachedImage(
+                          windowID: tab.parentWindowID,
+                          preferredTier: .preview
+                      ) {
+                hadPlaceholder = true
+                showImagePreview(
+                    cgImage: liveCached.image,
+                    for: window,
+                    on: screen,
+                    anchorRect: anchorRect,
+                    switcherFrame: switcherFrame,
+                    animateFrame: animateFrame
+                )
+                if liveCached.isPreferredTier && liveCached.isFresh {
+                    TabPreviewCache.shared.store(liveCached.image, for: tab, title: window.title)
+                    return
+                }
+            } else if canCaptureActive {
+                isFallbackMode = false
+                fallbackContainer.isHidden = true
+                headerIconView.isHidden = false
+                headerTitleLabel.isHidden = false
+                previewSurface.isHidden = false
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                previewSurface.layer?.contents = nil
+                previewSurface.layer?.backgroundColor = Theme.cardBackground.resolvedCGColor(for: effectiveAppearance)
+                CATransaction.commit()
+                layoutPreviewFrame(
+                    aspect: window.aspectRatio,
+                    isFallback: false,
+                    on: screen,
+                    anchorRect: anchorRect,
+                    switcherFrame: switcherFrame,
+                    animate: animateFrame
+                )
+            } else {
+                showFallbackCard(
+                    for: window,
+                    icon: appIcon,
+                    title: displayTitle,
+                    on: screen,
+                    anchorRect: anchorRect,
+                    switcherFrame: switcherFrame,
+                    animateFrame: animateFrame
+                )
+                guard TabPreviewCache.shared.hasDiskPreview(for: tab, title: window.title) else {
+                    return
+                }
+            }
+
+            let targetID = window.id
+            let maxPx = maxCapturePixelSize(for: window, on: screen)
+            let placeholderPresent = hadPlaceholder
+
+            currentCaptureTask = Task { [weak self] in
+                let cg: CGImage?
+                if canCaptureActive {
+                    if let captured = await ThumbnailService.shared.thumbnail(
+                        windowID: tab.parentWindowID,
+                        pixelSize: maxPx,
+                        tier: .preview
+                    ) {
+                        TabPreviewCache.shared.store(captured, for: tab, title: window.title)
+                        cg = captured
+                    } else {
+                        cg = await TabPreviewCache.shared.loadImage(for: tab, title: window.title)
+                    }
+                } else {
+                    cg = await TabPreviewCache.shared.loadImage(for: tab, title: window.title)
+                }
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.captureGeneration == gen, self.currentWindow?.id == targetID else { return }
+                    if let cg {
+                        self.showImagePreview(
+                            cgImage: cg,
+                            for: window,
+                            on: screen,
+                            anchorRect: anchorRect,
+                            switcherFrame: switcherFrame,
+                            animateFrame: !placeholderPresent
+                        )
+                    } else if canCaptureActive && !placeholderPresent {
+                        self.showFallbackCard(
+                            for: window,
+                            icon: appIcon,
+                            title: displayTitle,
+                            on: screen,
+                            anchorRect: anchorRect,
+                            switcherFrame: switcherFrame,
+                            animateFrame: false
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        // Non-capturable targets (windowless apps or missing permission)
         // render cleanly as compact native info cards rather than stretched icons.
-        let canCaptureWindow = Permissions.screenRecordingGranted && window.id > 0 && window.browserTab == nil
+        let canCaptureWindow = Permissions.screenRecordingGranted && window.id > 0
         if !canCaptureWindow {
-            showFallbackCard(for: window, icon: appIcon, title: displayTitle, on: screen, anchorRect: anchorRect, switcherFrame: switcherFrame)
+            showFallbackCard(
+                for: window,
+                icon: appIcon,
+                title: displayTitle,
+                on: screen,
+                anchorRect: anchorRect,
+                switcherFrame: switcherFrame,
+                animateFrame: animateFrame
+            )
             return
         }
 
-        // Fast path: prewarmed CGImage is already ready in memory (0ms instant preview!)
-        if let cached = prewarmedImage, cached.id == window.id {
-            showImagePreview(cgImage: cached.image, for: window, on: screen, anchorRect: anchorRect, switcherFrame: switcherFrame)
-            return
-        }
+        // Fast synchronous path: check shared LRU cache for fresh/stale preview or thumbnail placeholder.
+        let cached = ThumbnailService.shared.bestCachedImage(windowID: window.id, preferredTier: .preview)
+        if let cached {
+            showImagePreview(
+                cgImage: cached.image,
+                for: window,
+                on: screen,
+                anchorRect: anchorRect,
+                switcherFrame: switcherFrame,
+                animateFrame: animateFrame
+            )
+            // Already have a fresh high-res preview — zero async capture needed!
+            if cached.isPreferredTier && cached.isFresh {
+                return
+            }
+        } else {
+            // Cold miss: size frame cleanly to real aspect while capture completes.
+            isFallbackMode = false
+            fallbackContainer.isHidden = true
+            headerIconView.isHidden = false
+            headerTitleLabel.isHidden = false
+            previewSurface.isHidden = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            previewSurface.layer?.contents = nil
+            previewSurface.layer?.backgroundColor = Theme.cardBackground.resolvedCGColor(for: effectiveAppearance)
+            CATransaction.commit()
 
-        // Size frame cleanly to real aspect while capture completes (~50-120ms)
-        fallbackContainer.isHidden = true
-        headerIconView.isHidden = false
-        headerTitleLabel.isHidden = false
-        imageView.isHidden = false
-        imageView.image = nil
-        layoutPreviewFrame(
-            aspect: window.aspectRatio,
-            isFallback: false,
-            on: screen,
-            anchorRect: anchorRect,
-            switcherFrame: switcherFrame
-        )
+            layoutPreviewFrame(
+                aspect: window.aspectRatio,
+                isFallback: false,
+                on: screen,
+                anchorRect: anchorRect,
+                switcherFrame: switcherFrame,
+                animate: animateFrame
+            )
+        }
 
         let targetID = window.id
         let maxPx = maxCapturePixelSize(for: window, on: screen)
-        Task { [weak self] in
+        let hadInstantPlaceholder = (cached != nil)
+
+        currentCaptureTask = Task { [weak self] in
             let cg = await ThumbnailService.shared.thumbnail(windowID: targetID, pixelSize: maxPx, tier: .preview)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.captureGeneration == gen, self.currentWindow?.id == targetID else { return }
                 if let cg {
-                    self.prewarmedImage = (targetID, cg)
                     self.showImagePreview(
                         cgImage: cg,
                         for: window,
                         on: screen,
                         anchorRect: anchorRect,
-                        switcherFrame: switcherFrame
+                        switcherFrame: switcherFrame,
+                        animateFrame: false
                     )
-                } else {
+                } else if !hadInstantPlaceholder {
                     self.showFallbackCard(
                         for: window,
                         icon: appIcon,
                         title: displayTitle,
                         on: screen,
                         anchorRect: anchorRect,
-                        switcherFrame: switcherFrame
+                        switcherFrame: switcherFrame,
+                        animateFrame: false
                     )
                 }
             }
@@ -270,12 +527,14 @@ final class QuickLookPanel: NSPanel {
         for window: WindowInfo,
         on screen: NSScreen,
         anchorRect: NSRect?,
-        switcherFrame: NSRect
+        switcherFrame: NSRect,
+        animateFrame: Bool
     ) {
+        isFallbackMode = false
         fallbackContainer.isHidden = true
         headerIconView.isHidden = false
         headerTitleLabel.isHidden = false
-        imageView.isHidden = false
+        previewSurface.isHidden = false
 
         let aspect = cgImage.height > 0 ? CGFloat(cgImage.width) / CGFloat(cgImage.height) : window.aspectRatio
         layoutPreviewFrame(
@@ -283,11 +542,16 @@ final class QuickLookPanel: NSPanel {
             isFallback: false,
             on: screen,
             anchorRect: anchorRect,
-            switcherFrame: switcherFrame
+            switcherFrame: switcherFrame,
+            animate: animateFrame
         )
-        let backing = screen.backingScaleFactor
-        let pointSize = NSSize(width: CGFloat(cgImage.width) / backing, height: CGFloat(cgImage.height) / backing)
-        imageView.image = NSImage(cgImage: cgImage, size: pointSize)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        previewSurface.layer?.backgroundColor = nil
+        previewSurface.layer?.contents = cgImage
+        previewSurface.layer?.contentsScale = screen.backingScaleFactor
+        CATransaction.commit()
     }
 
     private func showFallbackCard(
@@ -296,10 +560,15 @@ final class QuickLookPanel: NSPanel {
         title: String,
         on screen: NSScreen,
         anchorRect: NSRect?,
-        switcherFrame: NSRect
+        switcherFrame: NSRect,
+        animateFrame: Bool
     ) {
-        imageView.isHidden = true
-        imageView.image = nil
+        isFallbackMode = true
+        previewSurface.isHidden = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        previewSurface.layer?.contents = nil
+        CATransaction.commit()
         headerIconView.isHidden = true
         headerTitleLabel.isHidden = true
         fallbackContainer.isHidden = false
@@ -307,12 +576,17 @@ final class QuickLookPanel: NSPanel {
         fallbackIconView.image = icon
         fallbackTitleLabel.stringValue = window.ownerName
         if let tab = window.browserTab {
+            if !tab.domain.isEmpty, let badge = DomainBadgeCache.shared.image(forDomain: tab.domain) {
+                fallbackIconView.image = badge
+            }
             fallbackSubtitleLabel.stringValue = tab.domain.isEmpty ? tab.browserName : "\(tab.browserName) · \(tab.domain)"
             fallbackTitleLabel.stringValue = title
         } else if window.isMinimized {
-            fallbackSubtitleLabel.stringValue = title == window.ownerName ? "Minimized window" : title
+            fallbackSubtitleLabel.stringValue = title == window.ownerName
+                ? L10n.t("Minimized window", "已最小化窗口")
+                : title
         } else if window.id == 0 {
-            fallbackSubtitleLabel.stringValue = "No open window · Release to reopen"
+            fallbackSubtitleLabel.stringValue = L10n.t("No open window · Release to reopen", "无打开窗口 · 松开按键即可重新打开")
         } else {
             fallbackSubtitleLabel.stringValue = title
         }
@@ -322,7 +596,8 @@ final class QuickLookPanel: NSPanel {
             isFallback: true,
             on: screen,
             anchorRect: anchorRect,
-            switcherFrame: switcherFrame
+            switcherFrame: switcherFrame,
+            animate: animateFrame
         )
     }
 
@@ -337,7 +612,7 @@ final class QuickLookPanel: NSPanel {
 
     private func maxCapturePixelSize(for window: WindowInfo, on screen: NSScreen) -> CGSize {
         let vf = screen.visibleFrame
-        let scale = max(2.0, screen.backingScaleFactor)
+        let scale = max(1.0, min(2.0, screen.backingScaleFactor))
         let maxW = min(680, vf.width * 0.48) * scale
         let maxH = min(440, vf.height * 0.46) * scale
         return CGSize(width: maxW, height: maxH)
@@ -348,7 +623,8 @@ final class QuickLookPanel: NSPanel {
         isFallback: Bool,
         on screen: NSScreen,
         anchorRect: NSRect?,
-        switcherFrame: NSRect
+        switcherFrame: NSRect,
+        animate: Bool
     ) {
         let vf = screen.visibleFrame
         let gap: CGFloat = 14
@@ -403,17 +679,33 @@ final class QuickLookPanel: NSPanel {
             : max(vf.minY + edgeMargin, switcherFrame.minY - gap - panelSize.height)
 
         let targetFrame = NSRect(x: clampedX.rounded(), y: y.rounded(), width: panelSize.width, height: panelSize.height)
-        setFrame(targetFrame, display: true, animate: false)
-        layoutInternalSubviews(for: panelSize, isFallback: isFallback)
+        let frameDelta = abs(frame.origin.x - targetFrame.origin.x)
+            + abs(frame.origin.y - targetFrame.origin.y)
+            + abs(frame.size.width - targetFrame.size.width)
+            + abs(frame.size.height - targetFrame.size.height)
+
+        if frameDelta < 1.0 {
+            layoutInternalSubviews(for: panelSize)
+            return
+        }
+
+        if animate && isVisible {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.11
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            setFrame(targetFrame, display: true, animate: false)
+            layoutInternalSubviews(for: panelSize)
+        }
     }
 
-    private func layoutInternalSubviews(for size: NSSize, isFallback: Bool) {
+    private func layoutInternalSubviews(for size: NSSize) {
         let bounds = NSRect(origin: .zero, size: size)
-        contentView?.frame = bounds
         surfaceView.frame = bounds
-        surfaceView.layoutSubtreeIfNeeded()
 
-        if isFallback {
+        if isFallbackMode {
             fallbackContainer.frame = bounds
             let iconDim: CGFloat = 40
             let padX: CGFloat = 16
@@ -449,7 +741,7 @@ final class QuickLookPanel: NSPanel {
             height: 16
         )
 
-        imageView.frame = NSRect(
+        previewSurface.frame = NSRect(
             x: padX,
             y: padBottom,
             width: max(40, size.width - padX * 2),

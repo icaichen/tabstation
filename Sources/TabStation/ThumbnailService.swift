@@ -2,34 +2,158 @@ import AppKit
 import CoreGraphics
 import ScreenCaptureKit
 
-/// Captures crisp, aspect-accurate window images via ScreenCaptureKit.
+/// Captures crisp, aspect-accurate window images via ScreenCaptureKit, backed by a
+/// lock-protected synchronous LRU cache so frame-0 rendering never flashes blank cards.
 actor ThumbnailService {
     static let shared = ThumbnailService()
 
-    enum ResolutionTier: Hashable {
+    enum ResolutionTier: Hashable, Sendable {
         case thumbnail
         case preview
     }
 
-    private struct CacheKey: Hashable {
+    struct CacheKey: Hashable, Sendable {
         let windowID: CGWindowID
         let tier: ResolutionTier
     }
 
+    struct CachedLookup: @unchecked Sendable {
+        let image: CGImage
+        let isPreferredTier: Bool
+        let isFresh: Bool
+    }
+
+    /// Synchronous, thread-safe LRU store for captured CGImages so the main thread
+    /// can paint warm/stale screenshots immediately without an actor hop.
+    private final class ImageStore: @unchecked Sendable {
+        private struct Entry {
+            let image: CGImage
+            let aspectRatio: CGFloat
+            let capturedAt: TimeInterval
+            var lastAccess: TimeInterval
+        }
+
+        private let lock = NSLock()
+        private var entries: [CacheKey: Entry] = [:]
+        private let maxThumbnails = 64
+        private let maxPreviews = 24
+        private let thumbnailTTL: TimeInterval = 8.0
+        private let previewTTL: TimeInterval = 5.0
+        private let maxStaleAge: TimeInterval = 180.0
+
+        func ttl(for tier: ResolutionTier) -> TimeInterval {
+            tier == .preview ? previewTTL : thumbnailTTL
+        }
+
+        func freshImage(windowID: CGWindowID, tier: ResolutionTier) -> CGImage? {
+            guard windowID > 0 else { return nil }
+            let now = ProcessInfo.processInfo.systemUptime
+            let key = CacheKey(windowID: windowID, tier: tier)
+            lock.lock()
+            defer { lock.unlock() }
+            guard var entry = entries[key] else { return nil }
+            if now - entry.capturedAt < ttl(for: tier) {
+                entry.lastAccess = now
+                entries[key] = entry
+                return entry.image
+            }
+            return nil
+        }
+
+        /// Returns the best available cached image synchronously for instant frame-0 display:
+        /// 1. Preferred tier (fresh or stale within maxStaleAge)
+        /// 2. Opposite tier as a progressive placeholder (e.g. `.thumbnail` while `.preview` loads,
+        ///    or `.preview` which is sharper than `.thumbnail`).
+        func bestAvailable(windowID: CGWindowID, preferredTier: ResolutionTier) -> CachedLookup? {
+            guard windowID > 0 else { return nil }
+            let now = ProcessInfo.processInfo.systemUptime
+            let preferredKey = CacheKey(windowID: windowID, tier: preferredTier)
+            let alternateTier: ResolutionTier = preferredTier == .preview ? .thumbnail : .preview
+            let alternateKey = CacheKey(windowID: windowID, tier: alternateTier)
+
+            lock.lock()
+            defer { lock.unlock() }
+
+            if var entry = entries[preferredKey], now - entry.capturedAt < maxStaleAge {
+                entry.lastAccess = now
+                entries[preferredKey] = entry
+                let fresh = (now - entry.capturedAt) < ttl(for: preferredTier)
+                return CachedLookup(image: entry.image, isPreferredTier: true, isFresh: fresh)
+            }
+
+            if var alt = entries[alternateKey], now - alt.capturedAt < maxStaleAge {
+                alt.lastAccess = now
+                entries[alternateKey] = alt
+                // A fresh `.preview` is strictly higher-res than `.thumbnail` and counts as fresh for thumbnails.
+                let usableAsFresh = (preferredTier == .thumbnail && (now - alt.capturedAt) < ttl(for: .thumbnail))
+                return CachedLookup(
+                    image: alt.image,
+                    isPreferredTier: preferredTier == .thumbnail,
+                    isFresh: usableAsFresh
+                )
+            }
+
+            return nil
+        }
+
+        func store(image: CGImage, aspectRatio: CGFloat, windowID: CGWindowID, tier: ResolutionTier) {
+            let now = ProcessInfo.processInfo.systemUptime
+            let key = CacheKey(windowID: windowID, tier: tier)
+            lock.lock()
+            entries[key] = Entry(image: image, aspectRatio: aspectRatio, capturedAt: now, lastAccess: now)
+            evictIfNeededLocked(tier: tier)
+            lock.unlock()
+        }
+
+        func prune(keeping validWindowIDs: Set<CGWindowID>) {
+            let now = ProcessInfo.processInfo.systemUptime
+            lock.lock()
+            entries = entries.filter { key, entry in
+                if validWindowIDs.contains(key.windowID) {
+                    return true
+                }
+                // Keep recently captured entries briefly (e.g. transiently hidden windows),
+                // but evict closed windows promptly so IOSurface memory stays bounded.
+                return (now - entry.lastAccess) < 30.0
+            }
+            lock.unlock()
+        }
+
+        private func evictIfNeededLocked(tier: ResolutionTier) {
+            let limit = tier == .preview ? maxPreviews : maxThumbnails
+            let tierKeys = entries.filter { $0.key.tier == tier }
+            guard tierKeys.count > limit else { return }
+            let overflow = tierKeys.count - limit
+            let oldest = tierKeys.sorted { $0.value.lastAccess < $1.value.lastAccess }.prefix(overflow)
+            for (key, _) in oldest {
+                entries.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private let imageStore = ImageStore()
     private var content: SCShareableContent?
     private var fetchedAt: Date?
     private var windowsByID: [CGWindowID: SCWindow] = [:]
-    private var thumbnailCache: [CacheKey: (image: CGImage, aspectRatio: CGFloat, timestamp: TimeInterval)] = [:]
-    private var staleCache: [CGWindowID: CGImage] = [:]
     private var inFlightRefresh: Task<Bool, Never>?
-    private let cacheTTL: TimeInterval = 6.0
-    private let ttl: TimeInterval = 2.5
+    private var inFlightCaptures: [CacheKey: Task<CGImage?, Never>] = [:]
+    private let ttl: TimeInterval = 3.0
 
     nonisolated var permissionGranted: Bool {
         CGPreflightScreenCaptureAccess()
     }
 
     var lastCaptureSucceeded: Bool { content != nil }
+
+    /// Zero-hop synchronous lookup for instant frame-0 rendering on the main thread.
+    nonisolated func bestCachedImage(windowID: CGWindowID, preferredTier: ResolutionTier = .thumbnail) -> CachedLookup? {
+        imageStore.bestAvailable(windowID: windowID, preferredTier: preferredTier)
+    }
+
+    /// Fast cache-only lookup for fresh thumbnails (synchronous, nonisolated).
+    nonisolated func cachedThumbnail(windowID: CGWindowID, tier: ResolutionTier = .thumbnail) -> CGImage? {
+        imageStore.freshImage(windowID: windowID, tier: tier)
+    }
 
     @discardableResult
     func refresh(force: Bool = false) async -> Bool {
@@ -67,6 +191,7 @@ actor ThumbnailService {
         self.content = freshContent
         self.windowsByID = map
         self.fetchedAt = Date()
+        imageStore.prune(keeping: Set(map.keys))
     }
 
     private func clearRefreshedContent() {
@@ -92,37 +217,54 @@ actor ThumbnailService {
         }
     }
 
-    /// Fast cache-only lookup for instant warm rendering when opening the switcher.
-    func cachedThumbnail(windowID: CGWindowID, tier: ResolutionTier = .thumbnail) -> CGImage? {
-        guard windowID > 0 else { return nil }
-        let now = ProcessInfo.processInfo.systemUptime
-        let key = CacheKey(windowID: windowID, tier: tier)
-        if let cached = thumbnailCache[key], now - cached.timestamp < cacheTTL {
-            return cached.image
-        }
-        return nil
+    /// Silently pre-captures a window's thumbnail/preview if not already fresh or in flight.
+    func prewarmWindow(
+        windowID: CGWindowID,
+        pixelSize: CGSize,
+        tier: ResolutionTier = .thumbnail
+    ) async {
+        guard permissionGranted, windowID > 0 else { return }
+        if imageStore.freshImage(windowID: windowID, tier: tier) != nil { return }
+        _ = await thumbnail(windowID: windowID, pixelSize: pixelSize, tier: tier)
     }
 
     /// Captures one window fitting within `pixelSize`, strictly preserving the
     /// window's real ScreenCaptureKit aspect ratio to prevent black letterbox bars.
+    /// Coalesces concurrent requests for the same `(windowID, tier)`.
     func thumbnail(
         windowID: CGWindowID,
         pixelSize: CGSize,
         tier: ResolutionTier = .thumbnail
     ) async -> CGImage? {
         guard windowID > 0 else { return nil }
-        let now = ProcessInfo.processInfo.systemUptime
         let key = CacheKey(windowID: windowID, tier: tier)
-        if let cached = thumbnailCache[key], now - cached.timestamp < cacheTTL {
-            return cached.image
+        if let fresh = imageStore.freshImage(windowID: windowID, tier: tier) {
+            return fresh
         }
 
-        guard await refresh() else { return staleCache[windowID] }
+        // Deduplicate concurrent captures for the exact same window & tier (e.g. prewarm + show).
+        if let existing = inFlightCaptures[key] {
+            return await existing.value
+        }
+
+        if Task.isCancelled {
+            return imageStore.bestAvailable(windowID: windowID, preferredTier: tier)?.image
+        }
+
+        guard await refresh() else {
+            return imageStore.bestAvailable(windowID: windowID, preferredTier: tier)?.image
+        }
         if windowsByID[windowID] == nil,
-           let fetchedAt, Date().timeIntervalSince(fetchedAt) > 0.25 {
+           let fetchedAt, Date().timeIntervalSince(fetchedAt) > 0.35 {
             _ = await refresh(force: true)
         }
-        guard let window = windowsByID[windowID] else { return staleCache[windowID] }
+        guard let window = windowsByID[windowID] else {
+            return imageStore.bestAvailable(windowID: windowID, preferredTier: tier)?.image
+        }
+
+        if Task.isCancelled {
+            return imageStore.bestAvailable(windowID: windowID, preferredTier: tier)?.image
+        }
 
         let fitted = aspectFittedPixelSize(windowFrame: window.frame, maxSize: pixelSize)
         let filter = SCContentFilter(desktopIndependentWindow: window)
@@ -132,21 +274,35 @@ actor ThumbnailService {
         config.showsCursor = false
         config.scalesToFit = true
 
-        let image = await captureImageWithTimeout(filter: filter, configuration: config, timeoutNanoseconds: 1_500_000_000)
-        if let image {
-            let ratio = window.frame.height > 0 ? (window.frame.width / window.frame.height) : 1.6
-            thumbnailCache[key] = (image, ratio, now)
-            staleCache[windowID] = image
-            return image
+        let ratio = window.frame.height > 0 ? (window.frame.width / window.frame.height) : 1.6
+        let store = self.imageStore
+
+        let captureTask = Task<CGImage?, Never> {
+            let image = await Self.captureImageWithTimeout(
+                filter: filter,
+                configuration: config,
+                timeoutNanoseconds: 1_000_000_000
+            )
+            if let image {
+                store.store(image: image, aspectRatio: ratio, windowID: windowID, tier: tier)
+                return image
+            }
+            return store.bestAvailable(windowID: windowID, preferredTier: tier)?.image
         }
-        return staleCache[windowID]
+
+        inFlightCaptures[key] = captureTask
+        let result = await captureTask.value
+        inFlightCaptures.removeValue(forKey: key)
+        return result
     }
 
-    private nonisolated func captureImageWithTimeout(
+    private nonisolated static func captureImageWithTimeout(
         filter: SCContentFilter,
         configuration: SCStreamConfiguration,
         timeoutNanoseconds: UInt64
     ) async -> CGImage? {
+        if Task.isCancelled { return nil }
+
         final class OnceGate: @unchecked Sendable {
             private let lock = NSLock()
             private var finished = false

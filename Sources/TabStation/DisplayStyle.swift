@@ -1,5 +1,48 @@
 import AppKit
 
+/// Thread-safe in-memory cache for frequently read UserDefaults preferences so hot paths
+/// (CGEventTap, 120Hz mouse hover, WindowItemView layout, WindowEnumerator) avoid repeated
+/// CFPreferences lookups.
+private final class PrefsCache: @unchecked Sendable {
+    static let shared = PrefsCache()
+    private let lock = NSLock()
+    private var values: [String: Any] = [:]
+
+    func get<T>(_ key: String, load: () -> T) -> T {
+        lock.lock()
+        if let cached = values[key] as? T {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let loaded = load()
+        lock.lock()
+        values[key] = loaded
+        lock.unlock()
+        return loaded
+    }
+
+    func set<T>(_ key: String, value: T) {
+        lock.lock()
+        values[key] = value
+        lock.unlock()
+    }
+
+    func invalidate(_ key: String) {
+        lock.lock()
+        values.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    func invalidate(_ keys: [String]) {
+        lock.lock()
+        for k in keys {
+            values.removeValue(forKey: k)
+        }
+        lock.unlock()
+    }
+}
+
 enum DisplayStyle: String, CaseIterable {
     case full = "full"
     case thumbnailsOnly = "thumbnailsOnly"
@@ -27,16 +70,21 @@ enum DisplayStyle: String, CaseIterable {
         }
     }
 
+    private static let storeKey = "TabStation.displayStyle"
+
     static var current: DisplayStyle {
         get {
-            guard let raw = UserDefaults.standard.string(forKey: "TabStation.displayStyle"),
-                  let style = DisplayStyle(rawValue: raw) else {
-                return .thumbnailsOnly
+            PrefsCache.shared.get(storeKey) {
+                guard let raw = UserDefaults.standard.string(forKey: storeKey),
+                      let style = DisplayStyle(rawValue: raw) else {
+                    return .thumbnailsOnly
+                }
+                return style
             }
-            return style
         }
         set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: "TabStation.displayStyle")
+            UserDefaults.standard.set(newValue.rawValue, forKey: storeKey)
+            PrefsCache.shared.set(storeKey, value: newValue)
             NotificationCenter.default.post(name: .tabStationAppearanceChanged, object: nil)
         }
     }
@@ -87,16 +135,21 @@ enum ThumbnailSize: String, CaseIterable {
         }
     }
 
+    private static let storeKey = "TabStation.thumbnailSize"
+
     static var current: ThumbnailSize {
         get {
-            guard let raw = UserDefaults.standard.string(forKey: "TabStation.thumbnailSize"),
-                  let size = ThumbnailSize(rawValue: raw) else {
-                return .medium
+            PrefsCache.shared.get(storeKey) {
+                guard let raw = UserDefaults.standard.string(forKey: storeKey),
+                      let size = ThumbnailSize(rawValue: raw) else {
+                    return .medium
+                }
+                return size
             }
-            return size
         }
         set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: "TabStation.thumbnailSize")
+            UserDefaults.standard.set(newValue.rawValue, forKey: storeKey)
+            PrefsCache.shared.set(storeKey, value: newValue)
             NotificationCenter.default.post(name: .tabStationAppearanceChanged, object: nil)
         }
     }
@@ -179,97 +232,126 @@ enum AppearancePreferences {
     }
 
     static var autoPreviewOnHold: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.autoPreviewOnHold) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.autoPreviewOnHold) {
+                UserDefaults.standard.object(forKey: Keys.autoPreviewOnHold) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.autoPreviewOnHold)
+            PrefsCache.shared.set(Keys.autoPreviewOnHold, value: newValue)
             postChange()
         }
     }
 
     static var showFooterHints: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.showFooterHints) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.showFooterHints) {
+                UserDefaults.standard.object(forKey: Keys.showFooterHints) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.showFooterHints)
+            PrefsCache.shared.set(Keys.showFooterHints, value: newValue)
             postChange()
         }
     }
 
     static var autoAdjustSize: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.autoAdjustSize) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.autoAdjustSize) {
+                UserDefaults.standard.object(forKey: Keys.autoAdjustSize) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.autoAdjustSize)
+            PrefsCache.shared.set(Keys.autoAdjustSize, value: newValue)
             postChange()
         }
     }
 
     static var theme: AppearanceTheme {
         get {
-            guard let raw = UserDefaults.standard.string(forKey: Keys.theme),
-                  let value = AppearanceTheme(rawValue: raw) else {
-                return .system
+            PrefsCache.shared.get(Keys.theme) {
+                guard let raw = UserDefaults.standard.string(forKey: Keys.theme),
+                      let value = AppearanceTheme(rawValue: raw) else {
+                    return .system
+                }
+                return value
             }
-            return value
         }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: Keys.theme)
+            PrefsCache.shared.set(Keys.theme, value: newValue)
             postChange()
         }
     }
 
     static var backgroundStyle: BackgroundStyle {
         get {
-            guard let raw = UserDefaults.standard.string(forKey: Keys.backgroundStyle),
-                  let value = BackgroundStyle(rawValue: raw) else {
-                return .frosted
+            PrefsCache.shared.get(Keys.backgroundStyle) {
+                guard let raw = UserDefaults.standard.string(forKey: Keys.backgroundStyle),
+                      let value = BackgroundStyle(rawValue: raw) else {
+                    return .frosted
+                }
+                return value
             }
-            return value
         }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: Keys.backgroundStyle)
+            PrefsCache.shared.set(Keys.backgroundStyle, value: newValue)
             postChange()
         }
     }
 
     static var panelOpacity: Double {
         get {
-            guard UserDefaults.standard.object(forKey: Keys.panelOpacity) != nil else {
-                return 0.85
+            PrefsCache.shared.get(Keys.panelOpacity) {
+                guard UserDefaults.standard.object(forKey: Keys.panelOpacity) != nil else {
+                    return 0.85
+                }
+                return min(max(UserDefaults.standard.double(forKey: Keys.panelOpacity), 0.30), 1.0)
             }
-            return min(max(UserDefaults.standard.double(forKey: Keys.panelOpacity), 0.30), 1.0)
         }
         set {
             let clamped = min(max(newValue, 0.30), 1.0)
             UserDefaults.standard.set(clamped, forKey: Keys.panelOpacity)
+            PrefsCache.shared.set(Keys.panelOpacity, value: clamped)
             postChange()
         }
     }
 
     static var accentColorChoice: AccentColorChoice {
         get {
-            guard let raw = UserDefaults.standard.string(forKey: Keys.accentChoice),
-                  let value = AccentColorChoice(rawValue: raw) else {
-                return .graphite
+            PrefsCache.shared.get(Keys.accentChoice) {
+                guard let raw = UserDefaults.standard.string(forKey: Keys.accentChoice),
+                      let value = AccentColorChoice(rawValue: raw) else {
+                    return .graphite
+                }
+                return value
             }
-            return value
         }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: Keys.accentChoice)
+            PrefsCache.shared.set(Keys.accentChoice, value: newValue)
             postChange()
         }
     }
 
     static var customAccentColor: NSColor {
         get {
-            guard let comps = UserDefaults.standard.array(forKey: Keys.customAccentRGB) as? [Double],
-                  comps.count >= 3 else {
-                return NSColor.systemBlue
+            PrefsCache.shared.get(Keys.customAccentRGB) {
+                guard let comps = UserDefaults.standard.array(forKey: Keys.customAccentRGB) as? [Double],
+                      comps.count >= 3 else {
+                    return NSColor.systemBlue
+                }
+                return NSColor(
+                    srgbRed: CGFloat(comps[0]),
+                    green: CGFloat(comps[1]),
+                    blue: CGFloat(comps[2]),
+                    alpha: 1.0
+                )
             }
-            return NSColor(
-                srgbRed: CGFloat(comps[0]),
-                green: CGFloat(comps[1]),
-                blue: CGFloat(comps[2]),
-                alpha: 1.0
-            )
         }
         set {
             let converted = newValue.usingColorSpace(.sRGB) ?? newValue
@@ -280,6 +362,8 @@ enum AppearancePreferences {
             ]
             UserDefaults.standard.set(comps, forKey: Keys.customAccentRGB)
             UserDefaults.standard.set(AccentColorChoice.custom.rawValue, forKey: Keys.accentChoice)
+            PrefsCache.shared.set(Keys.customAccentRGB, value: converted)
+            PrefsCache.shared.set(Keys.accentChoice, value: AccentColorChoice.custom)
             postChange()
         }
     }
@@ -298,6 +382,7 @@ enum AppearancePreferences {
         for key in keys {
             UserDefaults.standard.removeObject(forKey: key)
         }
+        PrefsCache.shared.invalidate(keys)
         postChange()
     }
 
@@ -324,72 +409,112 @@ enum FeaturePreferences {
     }
 
     static var arrowKeySnappingEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.arrowKeySnapping) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.arrowKeySnapping) {
+                UserDefaults.standard.object(forKey: Keys.arrowKeySnapping) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.arrowKeySnapping)
+            PrefsCache.shared.set(Keys.arrowKeySnapping, value: newValue)
             postChange()
         }
     }
 
     static var spaceQuickLookEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.spaceQuickLook) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.spaceQuickLook) {
+                UserDefaults.standard.object(forKey: Keys.spaceQuickLook) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.spaceQuickLook)
+            PrefsCache.shared.set(Keys.spaceQuickLook, value: newValue)
             postChange()
         }
     }
 
     static var hoverActionPillsEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.hoverActionPills) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.hoverActionPills) {
+                UserDefaults.standard.object(forKey: Keys.hoverActionPills) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.hoverActionPills)
+            PrefsCache.shared.set(Keys.hoverActionPills, value: newValue)
             postChange()
         }
     }
 
     /// When true, moving the mouse over a card selects that window or tab; keyboard-only users can disable this.
     static var hoverSelectEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.hoverSelect) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.hoverSelect) {
+                UserDefaults.standard.object(forKey: Keys.hoverSelect) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.hoverSelect)
+            PrefsCache.shared.set(Keys.hoverSelect, value: newValue)
             postChange()
         }
     }
 
     static var pinShortcutEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.pinShortcut) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.pinShortcut) {
+                UserDefaults.standard.object(forKey: Keys.pinShortcut) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.pinShortcut)
+            PrefsCache.shared.set(Keys.pinShortcut, value: newValue)
             postChange()
         }
     }
 
     static var displayMoveShortcutEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.displayMoveShortcut) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.displayMoveShortcut) {
+                UserDefaults.standard.object(forKey: Keys.displayMoveShortcut) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.displayMoveShortcut)
+            PrefsCache.shared.set(Keys.displayMoveShortcut, value: newValue)
             postChange()
         }
     }
 
     static var browserTabsShortcutEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.browserTabsShortcut) as? Bool ?? true }
+        get {
+            PrefsCache.shared.get(Keys.browserTabsShortcut) {
+                UserDefaults.standard.object(forKey: Keys.browserTabsShortcut) as? Bool ?? true
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.browserTabsShortcut)
+            PrefsCache.shared.set(Keys.browserTabsShortcut, value: newValue)
             postChange()
         }
     }
 
     static var includeBrowserTabsByDefault: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.includeBrowserTabs) as? Bool ?? false }
+        get {
+            PrefsCache.shared.get(Keys.includeBrowserTabs) {
+                UserDefaults.standard.object(forKey: Keys.includeBrowserTabs) as? Bool ?? false
+            }
+        }
         set {
             UserDefaults.standard.set(newValue, forKey: Keys.includeBrowserTabs)
+            PrefsCache.shared.set(Keys.includeBrowserTabs, value: newValue)
             postChange()
         }
     }
 
     static func resetDefaults() {
-        for key in [
+        let keys = [
             Keys.arrowKeySnapping,
             Keys.spaceQuickLook,
             Keys.hoverActionPills,
@@ -398,9 +523,11 @@ enum FeaturePreferences {
             Keys.displayMoveShortcut,
             Keys.browserTabsShortcut,
             Keys.includeBrowserTabs
-        ] {
+        ]
+        for key in keys {
             UserDefaults.standard.removeObject(forKey: key)
         }
+        PrefsCache.shared.invalidate(keys)
         postChange()
     }
 
@@ -416,11 +543,19 @@ enum GeneralPreferences {
     }
 
     static var followActiveDisplay: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.followActiveDisplay) as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: Keys.followActiveDisplay) }
+        get {
+            PrefsCache.shared.get(Keys.followActiveDisplay) {
+                UserDefaults.standard.object(forKey: Keys.followActiveDisplay) as? Bool ?? true
+            }
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Keys.followActiveDisplay)
+            PrefsCache.shared.set(Keys.followActiveDisplay, value: newValue)
+        }
     }
 
     static func resetDefaults() {
         UserDefaults.standard.removeObject(forKey: Keys.followActiveDisplay)
+        PrefsCache.shared.invalidate(Keys.followActiveDisplay)
     }
 }

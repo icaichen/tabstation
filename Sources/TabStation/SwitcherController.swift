@@ -23,13 +23,18 @@ final class SwitcherController {
     private var lastActiveAppPID: pid_t = 0
 
     private(set) var isVisible = false
+    private(set) var isQuickLocating = false
+    private var locateQuery = ""
+    private var locateMatches: [Int] = []
+    private var locateMatchCursor = 0
 
     private var dwellPrewarmWorkItem: DispatchWorkItem?
     private var dwellShowWorkItem: DispatchWorkItem?
     private var transientNoticeWorkItem: DispatchWorkItem?
+    private var thumbnailLoadTask: Task<Void, Never>?
     private var quickLookPinnedBySpace = false
-    private let dwellPrewarmDelay: TimeInterval = 0.12
-    private let dwellShowDelay: TimeInterval = 0.36
+    private let dwellPrewarmDelay: TimeInterval = 0.08
+    private let dwellShowDelay: TimeInterval = 0.28
 
     /// Bounded concurrency for ScreenCaptureKit thumbnail capture pool.
     private let maxConcurrentCaptures = 6
@@ -135,6 +140,38 @@ final class SwitcherController {
             }
             moveSelection(by: -1)
 
+        case .moveUp:
+            guard isVisible else { return }
+            if let next = view.indexMovingVertically(from: selectedIndex, direction: -1) {
+                setSelection(next)
+            } else {
+                moveSelection(by: -1)
+            }
+
+        case .moveDown:
+            guard isVisible else { return }
+            if let next = view.indexMovingVertically(from: selectedIndex, direction: 1) {
+                setSelection(next)
+            } else {
+                moveSelection(by: 1)
+            }
+
+        case .startQuickLocate:
+            guard isVisible else { return }
+            beginQuickLocate()
+
+        case .quickLocateChar(let ch):
+            guard isVisible, isQuickLocating else { return }
+            appendQuickLocateCharacter(ch)
+
+        case .quickLocateBackspace:
+            guard isVisible, isQuickLocating else { return }
+            backspaceQuickLocate()
+
+        case .quickLocateCycleMatch(let backwards):
+            guard isVisible, isQuickLocating else { return }
+            cycleQuickLocateMatch(backwards: backwards)
+
         case .sameAppNext:
             guard isVisible else {
                 let scope = ShortcutScopeStore.load(.sameApp)
@@ -224,6 +261,10 @@ final class SwitcherController {
             showTransientNotice(msg)
 
         case .escape:
+            if isQuickLocating {
+                exitQuickLocate(clearNotice: true)
+                return
+            }
             if quickLook.isVisible {
                 quickLookPinnedBySpace = false
                 quickLook.hideAnimated()
@@ -253,7 +294,7 @@ final class SwitcherController {
         guard buildWindowList() else { return }
 
         let frontBundleID = NSRunningApplication(processIdentifier: frontAppPID)?.bundleIdentifier
-        var appWindows = allWindows.filter {
+        let appWindows = allWindows.filter {
             $0.pid == frontAppPID || (frontBundleID != nil && $0.bundleID == frontBundleID)
         }
 
@@ -262,12 +303,8 @@ final class SwitcherController {
             return
         }
 
-        // Accurately determine the active window of the front app via targeted AX query
-        if appWindows.count > 1 {
-            appWindows = WindowEnumerator.sortWindowsByAXOrder(pid: frontAppPID, windows: appWindows)
-        }
-
-        // Strictly show only the active app's windows. NEVER show all windows.
+        // WindowListCache already sorts by MRU + background AX order, so avoid synchronous
+        // main-thread AX IPC here that could stall CGEventTap on slow/hung applications.
         appFilterEnabled = true
         browserFilterEnabled = false
         transientBrowserTabs = []
@@ -363,17 +400,18 @@ final class SwitcherController {
 
     /// Rebuilds the grid and kicks off thumbnail loading. Shared by `show`
     /// and filter/action updates.
-    private func configureView(on screen: NSScreen) {
+    private func configureView(on screen: NSScreen, noticeOverride: [String]? = nil) {
         view.hints = makeHints()
         view.configure(
             items: makeItems(),
             availableHeight: screen.visibleFrame.height,
             availableWidth: screen.visibleFrame.width,
-            notice: makeNotice(),
+            notice: noticeOverride ?? makeNotice(),
             style: DisplayStyle.current,
-            size: ThumbnailSize.current
+            size: ThumbnailSize.current,
+            backingScale: screen.backingScaleFactor
         )
-        loadThumbnails()
+        loadThumbnails(on: screen)
     }
 
     /// Legend for the panel footer, derived from the live shortcuts and enabled features.
@@ -398,6 +436,7 @@ final class SwitcherController {
         if FeaturePreferences.browserTabsShortcutEnabled {
             list.append(L10n.t("S tabs", "S 标签页"))
         }
+        list.append(L10n.t("' locate", "' 定位"))
         list.append(L10n.t("W close", "W 关闭"))
         return list
     }
@@ -442,7 +481,9 @@ final class SwitcherController {
         selectedIndex = index
         view.setSelection(index, animated: animated)
         cancelDwellPreview()
-        if quickLook.isVisible && quickLookPinnedBySpace {
+        if quickLook.isVisible {
+            // Keep preview open and smoothly glide to the newly selected window whether
+            // triggered by Space or initial dwell (no jarring hide + 360ms re-wait).
             let screen = screenUnderCursor()
             quickLook.update(
                 for: visibleWindows[selectedIndex],
@@ -450,12 +491,22 @@ final class SwitcherController {
                 anchorRect: view.selectedCellScreenRect(),
                 switcherFrame: panel.frame
             )
+            prewarmQuickLookNeighbors(on: screen)
         } else {
-            if quickLook.isVisible {
-                quickLook.hideImmediately()
-            }
             scheduleDwellPreview()
         }
+    }
+
+    private func prewarmQuickLookNeighbors(on screen: NSScreen) {
+        guard visibleWindows.count > 1 else { return }
+        let count = visibleWindows.count
+        let nextIdx = (selectedIndex + 1) % count
+        let prevIdx = (selectedIndex - 1 + count) % count
+        var neighbors: [WindowInfo] = [visibleWindows[nextIdx]]
+        if prevIdx != nextIdx {
+            neighbors.append(visibleWindows[prevIdx])
+        }
+        quickLook.prewarmNeighbors(neighbors, on: screen)
     }
 
     private func scheduleDwellPreview() {
@@ -490,6 +541,7 @@ final class SwitcherController {
                 anchorRect: self.view.selectedCellScreenRect(),
                 switcherFrame: self.panel.frame
             )
+            self.prewarmQuickLookNeighbors(on: liveScreen)
         }
         dwellShowWorkItem = showWork
         DispatchQueue.main.asyncAfter(deadline: .now() + dwellShowDelay, execute: showWork)
@@ -534,12 +586,48 @@ final class SwitcherController {
     private func closeWindow(at index: Int) {
         guard index >= 0, index < visibleWindows.count else { return }
         let target = visibleWindows[index]
-        WindowActivator.close(target)
 
-        allWindows.removeAll(where: { $0.id == target.id })
-        visibleWindows.remove(at: index)
+        if let tab = target.browserTab {
+            DispatchQueue.global(qos: .userInteractive).async {
+                BrowserTabService.close(tab: tab)
+            }
+            // Decrement subsequent tabIndex values in the same browser window so rapid `W` presses stay accurate.
+            func adjustIndices(_ list: inout [WindowInfo]) {
+                list.removeAll(where: { $0.id == target.id })
+                for i in list.indices {
+                    if let other = list[i].browserTab,
+                       list[i].pid == target.pid,
+                       other.winIndex == tab.winIndex,
+                       other.tabIndex > tab.tabIndex {
+                        list[i].browserTab = BrowserTabInfo(
+                            url: other.url,
+                            winIndex: other.winIndex,
+                            tabIndex: other.tabIndex - 1,
+                            browserName: other.browserName,
+                            browserBundleID: other.browserBundleID,
+                            parentWindowID: other.parentWindowID,
+                            isActiveTab: other.isActiveTab
+                        )
+                    }
+                }
+            }
+            adjustIndices(&allWindows)
+            adjustIndices(&visibleWindows)
+            adjustIndices(&transientBrowserTabs)
+            WindowListCache.shared.updateCachedBrowserTabs(transientBrowserTabs)
+        } else {
+            DispatchQueue.global(qos: .userInteractive).async {
+                WindowActivator.close(target)
+            }
+            allWindows.removeAll(where: { $0.id == target.id })
+            visibleWindows.remove(at: index)
+        }
 
         if visibleWindows.isEmpty {
+            if browserFilterEnabled {
+                toggleBrowserTabsFilter()
+                return
+            }
             cancel()
             return
         }
@@ -554,7 +642,9 @@ final class SwitcherController {
     private func minimizeSelectedWindow() {
         guard selectedIndex >= 0, selectedIndex < visibleWindows.count else { return }
         let target = visibleWindows[selectedIndex]
-        WindowActivator.minimize(target)
+        DispatchQueue.global(qos: .userInteractive).async {
+            WindowActivator.minimize(target)
+        }
 
         // If not showing minimized windows in switcher, remove from strip
         if !UserDefaults.standard.bool(forKey: "TabStation.showMinimized") {
@@ -604,12 +694,17 @@ final class SwitcherController {
         // 1. Immediately activate and focus the chosen window with 0ms latency
         WindowActivator.activate(target)
 
-        // 2. If multi-monitor summon is enabled, move the window to active monitor
+        // If activating a browser tab, capture its live preview right after the browser switches to it.
+        if let tab = target.browserTab {
+            BrowserTabPreviewRecorder.shared.recordTabAfterActivation(tab, title: target.title, pid: target.pid)
+        }
+
+        // 2. If multi-monitor summon is enabled, move the window to active monitor asynchronously
         let followActive = GeneralPreferences.followActiveDisplay
         if followActive && NSScreen.screens.count > 1 {
             let winScreen = WindowGridManager.screenContaining(window: target)
             if winScreen != activeScreen {
-                DisplayDispatcher.move(window: target, to: activeScreen)
+                DisplayDispatcher.moveAsync(window: target, to: activeScreen)
             }
         }
     }
@@ -618,6 +713,9 @@ final class SwitcherController {
     /// while leaving state intact for `commit()` right after on the main queue.
     func hidePanelImmediately() {
         cancelDwellPreview()
+        exitQuickLocate(clearNotice: false)
+        thumbnailLoadTask?.cancel()
+        thumbnailLoadTask = nil
         transientNoticeWorkItem?.cancel()
         transientNoticeWorkItem = nil
         quickLookPinnedBySpace = false
@@ -638,6 +736,9 @@ final class SwitcherController {
 
     private func hide(instant: Bool = true) {
         cancelDwellPreview()
+        exitQuickLocate(clearNotice: false)
+        thumbnailLoadTask?.cancel()
+        thumbnailLoadTask = nil
         transientNoticeWorkItem?.cancel()
         transientNoticeWorkItem = nil
         quickLookPinnedBySpace = false
@@ -648,6 +749,9 @@ final class SwitcherController {
         } else if quickLook.isVisible {
             quickLook.hideAnimated()
         }
+
+        let topWindowsToPrewarm = Array(visibleWindows.prefix(3))
+        let screenScale = max(1.0, min(2.0, screenUnderCursor().backingScaleFactor))
 
         isAnimatingOut = true
         isVisible = false
@@ -665,6 +769,7 @@ final class SwitcherController {
             generation += 1  // abandon in-flight captures
             onSwitcherClose?()
             WindowListCache.shared.invalidateAndPrewarm()
+            schedulePostClosePrewarm(windows: topWindowsToPrewarm, backingScale: screenScale)
             return
         }
 
@@ -679,7 +784,197 @@ final class SwitcherController {
             self.generation += 1  // abandon in-flight captures
             self.onSwitcherClose?()
             WindowListCache.shared.invalidateAndPrewarm()
+            self.schedulePostClosePrewarm(windows: topWindowsToPrewarm, backingScale: screenScale)
         })
+    }
+
+    /// Silently refreshes the top MRU windows shortly after the switcher closes so the next
+    /// press of ⌥Tab renders warm frame-0 screenshots immediately.
+    private func schedulePostClosePrewarm(windows: [WindowInfo], backingScale: CGFloat) {
+        guard Permissions.screenRecordingGranted, !windows.isEmpty else { return }
+        let style = DisplayStyle.current
+        guard style != .iconsOnly || AppearancePreferences.autoPreviewOnHold else { return }
+
+        let size = ThumbnailSize.current
+        let tier: ThumbnailService.ResolutionTier = style == .iconsOnly ? .preview : .thumbnail
+        let targets = windows.filter { $0.id > 0 && $0.browserTab == nil }.prefix(2)
+        guard !targets.isEmpty else { return }
+
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            for win in targets {
+                let pixelSize: CGSize
+                if tier == .preview {
+                    pixelSize = CGSize(width: 680 * backingScale, height: 440 * backingScale)
+                } else {
+                    let w = min(size.maxWidth, max(size.minWidth, (size.baseHeight * win.aspectRatio).rounded()))
+                    pixelSize = CGSize(width: w * backingScale, height: size.baseHeight * backingScale)
+                }
+                await ThumbnailService.shared.prewarmWindow(windowID: win.id, pixelSize: pixelSize, tier: tier)
+            }
+        }
+    }
+
+    // MARK: - Quick Locate (`'` + name)
+
+    private func beginQuickLocate() {
+        isQuickLocating = true
+        locateQuery = ""
+        locateMatches = []
+        locateMatchCursor = 0
+        transientNoticeWorkItem?.cancel()
+        transientNoticeWorkItem = nil
+        setNotices([L10n.t("' _  (type name to jump · esc exit)", "' _（输入名称直达 · esc 退出）")])
+    }
+
+    private func exitQuickLocate(clearNotice: Bool) {
+        let wasLocating = isQuickLocating
+        isQuickLocating = false
+        locateQuery = ""
+        locateMatches = []
+        locateMatchCursor = 0
+        if clearNotice && wasLocating {
+            setNotices(makeNotice())
+        }
+    }
+
+    private func appendQuickLocateCharacter(_ ch: Character) {
+        guard locateQuery.count < 32 else { return }
+        if ch == " " && locateQuery.isEmpty { return }
+        locateQuery.append(ch)
+        applyQuickLocateQuery()
+    }
+
+    private func backspaceQuickLocate() {
+        guard !locateQuery.isEmpty else {
+            exitQuickLocate(clearNotice: true)
+            return
+        }
+        locateQuery.removeLast()
+        if locateQuery.isEmpty {
+            locateMatches = []
+            locateMatchCursor = 0
+            setNotices([L10n.t("' _  (type name to jump · esc exit)", "' _（输入名称直达 · esc 退出）")])
+        } else {
+            applyQuickLocateQuery()
+        }
+    }
+
+    private func cycleQuickLocateMatch(backwards: Bool) {
+        guard !locateMatches.isEmpty else {
+            if locateQuery.isEmpty {
+                exitQuickLocate(clearNotice: true)
+            }
+            return
+        }
+        let count = locateMatches.count
+        let delta = backwards ? -1 : 1
+        locateMatchCursor = ((locateMatchCursor + delta) % count + count) % count
+        setSelection(locateMatches[locateMatchCursor])
+        updateQuickLocateNotice()
+    }
+
+    private func applyQuickLocateQuery() {
+        let q = locateQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return }
+
+        var scored: [(index: Int, score: Int)] = []
+        scored.reserveCapacity(visibleWindows.count)
+
+        for (idx, win) in visibleWindows.enumerated() {
+            if let score = Self.locateScore(query: q, window: win) {
+                scored.append((idx, score))
+            }
+        }
+
+        scored.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.index < rhs.index
+        }
+
+        locateMatches = scored.map(\.index)
+        locateMatchCursor = 0
+        if let first = locateMatches.first {
+            setSelection(first)
+        }
+        updateQuickLocateNotice()
+    }
+
+    private func updateQuickLocateNotice() {
+        transientNoticeWorkItem?.cancel()
+        transientNoticeWorkItem = nil
+        if locateMatches.isEmpty {
+            setNotices([L10n.t("' \(locateQuery)  (no match)", "' \(locateQuery)（无匹配）")])
+        } else if locateMatches.count == 1 {
+            setNotices(["' \(locateQuery)"])
+        } else {
+            setNotices([L10n.t(
+                "' \(locateQuery)  ·  \(locateMatchCursor + 1)/\(locateMatches.count)  (' next)",
+                "' \(locateQuery)  ·  \(locateMatchCursor + 1)/\(locateMatches.count)（再按 ' 下一个）"
+            )])
+        }
+    }
+
+    /// Scores how well `window` matches a quick-locate query without hiding any cards.
+    private static func locateScore(query: String, window: WindowInfo) -> Int? {
+        let owner = window.ownerName.lowercased()
+        let title = window.title.lowercased()
+        let domain = window.browserTab?.domain.lowercased() ?? ""
+
+        // 1. Exact start-of-string prefix on app name or tab domain (e.g. 'f -> Finder, 'g -> github.com)
+        if owner.hasPrefix(query) || (!domain.isEmpty && domain.hasPrefix(query)) {
+            return 1000
+        }
+        // 2. Word-boundary prefix on app name (e.g. 'chr -> Google Chrome, 'code -> Visual Studio Code)
+        if hasWordPrefix(query, in: owner) {
+            return 920
+        }
+        // 3. Title prefix or word-boundary prefix on title/domain
+        if title.hasPrefix(query) || (!domain.isEmpty && hasWordPrefix(query, in: domain)) {
+            return 850
+        }
+        if hasWordPrefix(query, in: title) {
+            return 780
+        }
+        // 4. Substring match on app name / domain / title
+        if owner.contains(query) || (!domain.isEmpty && domain.contains(query)) {
+            return 620
+        }
+        if title.contains(query) {
+            return 520
+        }
+        // 5. Fuzzy subsequence match across owner + domain + title (e.g. 'vsc -> Visual Studio Code)
+        let combined = domain.isEmpty ? "\(owner) \(title)" : "\(domain) \(title) \(owner)"
+        if isSubsequence(query, in: combined) {
+            return 260
+        }
+        return nil
+    }
+
+    private static func hasWordPrefix(_ query: String, in text: String) -> Bool {
+        var atBoundary = true
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if atBoundary && text[idx...].hasPrefix(query) {
+                return true
+            }
+            atBoundary = !ch.isLetter && !ch.isNumber
+            idx = text.index(after: idx)
+        }
+        return false
+    }
+
+    private static func isSubsequence(_ query: String, in text: String) -> Bool {
+        var qIdx = query.startIndex
+        var tIdx = text.startIndex
+        while qIdx < query.endIndex && tIdx < text.endIndex {
+            if query[qIdx] == text[tIdx] {
+                qIdx = query.index(after: qIdx)
+            }
+            tIdx = text.index(after: tIdx)
+        }
+        return qIdx == query.endIndex
     }
 
     // MARK: - Workstation Actions
@@ -689,27 +984,33 @@ final class SwitcherController {
         cancelDwellPreview()
         guard selectedIndex >= 0, selectedIndex < visibleWindows.count else { return }
         let target = visibleWindows[selectedIndex]
+        let screen = screenUnderCursor()
         quickLookPinnedBySpace = !quickLook.isVisible
         quickLook.toggle(
             for: target,
-            on: screenUnderCursor(),
+            on: screen,
             anchorRect: view.selectedCellScreenRect(),
             switcherFrame: panel.frame
         )
+        if quickLook.isVisible {
+            prewarmQuickLookNeighbors(on: screen)
+        }
     }
 
     private func moveCurrentToNextDisplay() {
         guard selectedIndex >= 0, selectedIndex < visibleWindows.count else { return }
         let target = visibleWindows[selectedIndex]
-        let msg = DisplayDispatcher.moveToNextDisplay(window: target)
-        showTransientNotice(msg)
-        if quickLook.isVisible {
-            quickLook.update(
-                for: target,
-                on: screenUnderCursor(),
-                anchorRect: view.selectedCellScreenRect(),
-                switcherFrame: panel.frame
-            )
+        DisplayDispatcher.moveToNextDisplayAsync(window: target) { [weak self] msg in
+            guard let self, self.isVisible else { return }
+            self.showTransientNotice(msg)
+            if self.quickLook.isVisible {
+                self.quickLook.update(
+                    for: target,
+                    on: self.screenUnderCursor(),
+                    anchorRect: self.view.selectedCellScreenRect(),
+                    switcherFrame: self.panel.frame
+                )
+            }
         }
     }
 
@@ -722,17 +1023,20 @@ final class SwitcherController {
 
     private func toggleBrowserTabsFilter() {
         guard FeaturePreferences.browserTabsShortcutEnabled else { return }
+        exitQuickLocate(clearNotice: false)
 
         if browserFilterEnabled {
             browserFilterEnabled = false
             transientBrowserTabs = []
             applyFilter()
             let screen = screenUnderCursor()
-            configureView(on: screen)
-            layoutPanel(on: screen)
             selectedIndex = min(selectedIndex, max(0, visibleWindows.count - 1))
+            let noticeText = L10n.t("Showing all windows", "显示全部窗口")
+            configureView(on: screen, noticeOverride: [noticeText])
+            layoutPanel(on: screen)
             view.setSelection(selectedIndex, animated: false)
-            showTransientNotice(L10n.t("Showing all windows", "显示全部窗口"))
+            refreshPreviewAfterFilterChange(on: screen)
+            scheduleTransientNoticeClear()
             return
         }
 
@@ -743,15 +1047,17 @@ final class SwitcherController {
             transientBrowserTabs = cached
             applyFilter()
             let screen = screenUnderCursor()
-            view.armMouseHoverGuard()
-            configureView(on: screen)
-            layoutPanel(on: screen)
             selectedIndex = 0
-            view.setSelection(0, animated: false)
-            showTransientNotice(L10n.t(
+            view.armMouseHoverGuard()
+            let noticeText = L10n.t(
                 "Browser Tabs (\(cached.count)) — S to exit",
                 "浏览器标签页（\(cached.count)）— 再按 S 退出"
-            ))
+            )
+            configureView(on: screen, noticeOverride: [noticeText])
+            layoutPanel(on: screen)
+            view.setSelection(0, animated: false)
+            refreshPreviewAfterFilterChange(on: screen)
+            scheduleTransientNoticeClear()
         } else {
             showTransientNotice(L10n.t("Loading browser tabs…", "正在加载浏览器标签页…"))
         }
@@ -761,6 +1067,7 @@ final class SwitcherController {
             let fetchResult = BrowserTabService.shared.fetchTabsResult(promptIfNeeded: true)
             let freshTabs = fetchResult.tabs
             WindowListCache.shared.updateCachedBrowserTabs(freshTabs)
+            TabPreviewCache.shared.warmFromDisk(for: freshTabs)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isVisible, self.browserFilterEnabled, self.generation == currentGen else { return }
                 guard !freshTabs.isEmpty else {
@@ -768,42 +1075,65 @@ final class SwitcherController {
                     self.transientBrowserTabs = []
                     self.applyFilter()
                     let screen = self.screenUnderCursor()
-                    self.configureView(on: screen)
-                    self.layoutPanel(on: screen)
                     self.selectedIndex = min(self.selectedIndex, max(0, self.visibleWindows.count - 1))
-                    self.view.setSelection(self.selectedIndex, animated: false)
+                    let errNotice: String
                     if !fetchResult.deniedBrowsers.isEmpty {
                         let names = fetchResult.deniedBrowsers.joined(separator: ", ")
-                        self.showTransientNotice(L10n.t(
+                        errNotice = L10n.t(
                             "Allow Automation for \(names) in Privacy Settings",
                             "请在系统隐私设置中允许控制 \(names)"
-                        ))
+                        )
                     } else {
-                        self.showTransientNotice(L10n.t("No open browser tabs found", "未检测到打开的浏览器标签页"))
+                        errNotice = L10n.t("No open browser tabs found", "未检测到打开的浏览器标签页")
                     }
+                    self.configureView(on: screen, noticeOverride: [errNotice])
+                    self.layoutPanel(on: screen)
+                    self.view.setSelection(self.selectedIndex, animated: false)
+                    self.scheduleTransientNoticeClear()
                     return
                 }
                 self.transientBrowserTabs = freshTabs
                 if !self.browserTabsEqual(cached, freshTabs) {
                     self.applyFilter()
                     let screen = self.screenUnderCursor()
-                    self.configureView(on: screen)
-                    self.layoutPanel(on: screen)
                     self.selectedIndex = min(self.selectedIndex, max(0, freshTabs.count - 1))
-                    self.view.setSelection(self.selectedIndex, animated: false)
-                    self.showTransientNotice(L10n.t(
+                    let noticeText = L10n.t(
                         "Browser Tabs (\(freshTabs.count)) — S to exit",
                         "浏览器标签页（\(freshTabs.count)）— 再按 S 退出"
-                    ))
+                    )
+                    self.configureView(on: screen, noticeOverride: [noticeText])
+                    self.layoutPanel(on: screen)
+                    self.view.setSelection(self.selectedIndex, animated: false)
+                    self.refreshPreviewAfterFilterChange(on: screen)
+                    self.scheduleTransientNoticeClear()
                 }
             }
+        }
+    }
+
+    private func refreshPreviewAfterFilterChange(on screen: NSScreen) {
+        guard selectedIndex >= 0, selectedIndex < visibleWindows.count else { return }
+        if quickLook.isVisible {
+            quickLook.update(
+                for: visibleWindows[selectedIndex],
+                on: screen,
+                anchorRect: view.selectedCellScreenRect(),
+                switcherFrame: panel.frame
+            )
+            prewarmQuickLookNeighbors(on: screen)
+        } else {
+            scheduleDwellPreview()
         }
     }
 
     private func browserTabsEqual(_ lhs: [WindowInfo], _ rhs: [WindowInfo]) -> Bool {
         guard lhs.count == rhs.count else { return false }
         for (a, b) in zip(lhs, rhs) {
-            if a.id != b.id || a.title != b.title || a.browserTab?.url != b.browserTab?.url {
+            if a.id != b.id
+                || a.title != b.title
+                || a.browserTab?.url != b.browserTab?.url
+                || a.browserTab?.isActiveTab != b.browserTab?.isActiveTab
+                || a.browserTab?.parentWindowID != b.browserTab?.parentWindowID {
                 return false
             }
         }
@@ -811,8 +1141,12 @@ final class SwitcherController {
     }
 
     private func showTransientNotice(_ text: String) {
-        transientNoticeWorkItem?.cancel()
         setNotices([text])
+        scheduleTransientNoticeClear()
+    }
+
+    private func scheduleTransientNoticeClear() {
+        transientNoticeWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isVisible else { return }
             self.setNotices(self.makeNotice())
@@ -822,10 +1156,14 @@ final class SwitcherController {
     }
 
     private func setNotices(_ list: [String]) {
+        let hadNotice = view.notices.contains { !$0.isEmpty }
+        let hasNotice = list.contains { !$0.isEmpty }
         view.notices = list
         guard isVisible else { return }
-        layoutPanel(on: screenUnderCursor())
-        view.layoutSubtreeIfNeeded()
+        if hadNotice != hasNotice {
+            layoutPanel(on: screenUnderCursor())
+            view.layoutSubtreeIfNeeded()
+        }
     }
 
     // MARK: - Screens
@@ -848,55 +1186,160 @@ final class SwitcherController {
 
     // MARK: - Thumbnails
 
-    private func loadThumbnails() {
-        guard Permissions.screenRecordingGranted, DisplayStyle.current != .iconsOnly else {
+    private func loadThumbnails(on screen: NSScreen) {
+        thumbnailLoadTask?.cancel()
+        thumbnailLoadTask = nil
+
+        guard DisplayStyle.current != .iconsOnly else {
             return
         }
+
+        let canCaptureScreen = Permissions.screenRecordingGranted
 
         generation += 1
         let gen = generation
         let metrics = view.thumbnailMetrics
-        var targets: [(index: Int, id: CGWindowID, size: CGSize)] = []
+        let scale = max(1.0, min(2.0, screen.backingScaleFactor))
+        let service = ThumbnailService.shared
+
+        enum TargetKind {
+            case window(CGWindowID)
+            case activeBrowserTab(BrowserTabInfo, title: String, captureWindowID: CGWindowID)
+            case cachedBrowserTab(BrowserTabInfo, title: String)
+        }
+
+        struct LoadTarget {
+            let index: Int
+            let cellWindowID: CGWindowID
+            let size: CGSize
+            let hadCached: Bool
+            let kind: TargetKind
+        }
+
+        var targets: [LoadTarget] = []
+        targets.reserveCapacity(visibleWindows.count)
+
         for (index, window) in visibleWindows.enumerated() {
-            if window.browserTab != nil || window.id == 0 {
-                view.applyThumbnail(nil, at: index, windowID: window.id)
+            let width = min(metrics.maxWidth, max(metrics.minWidth, (metrics.height * window.aspectRatio).rounded()))
+            let size = CGSize(width: width * scale, height: metrics.height * scale)
+
+            if let tab = window.browserTab {
+                let ramHit = TabPreviewCache.shared.cachedImage(for: tab, title: window.title) != nil
+                if canCaptureScreen && tab.isActiveTab && tab.parentWindowID > 0 {
+                    // Always keep the currently active browser tab fresh via live ScreenCaptureKit capture.
+                    if ramHit,
+                       let liveCached = service.bestCachedImage(windowID: tab.parentWindowID, preferredTier: .thumbnail),
+                       liveCached.isFresh {
+                        continue
+                    }
+                    targets.append(LoadTarget(
+                        index: index,
+                        cellWindowID: window.id,
+                        size: size,
+                        hadCached: ramHit,
+                        kind: .activeBrowserTab(tab, title: window.title, captureWindowID: tab.parentWindowID)
+                    ))
+                } else if !ramHit && TabPreviewCache.shared.hasDiskPreview(for: tab, title: window.title) {
+                    // Background tab has a JPEG on disk not yet in RAM: load asynchronously.
+                    targets.append(LoadTarget(
+                        index: index,
+                        cellWindowID: window.id,
+                        size: size,
+                        hadCached: false,
+                        kind: .cachedBrowserTab(tab, title: window.title)
+                    ))
+                }
                 continue
             }
-            let width = min(metrics.maxWidth, max(metrics.minWidth, (metrics.height * window.aspectRatio).rounded()))
-            // 2x so thumbnails stay crisp on Retina displays.
-            let size = CGSize(width: width * 2, height: metrics.height * 2)
-            targets.append((index: index, id: window.id, size: size))
+
+            guard canCaptureScreen, window.id > 0 else { continue }
+
+            // Frame-0 cached images were already painted synchronously by SwitcherView.configure().
+            // Skip fresh cache hits completely; refresh only stale or missing ones.
+            if let cached = service.bestCachedImage(windowID: window.id, preferredTier: .thumbnail) {
+                if cached.isFresh {
+                    continue
+                }
+                targets.append(LoadTarget(
+                    index: index,
+                    cellWindowID: window.id,
+                    size: size,
+                    hadCached: true,
+                    kind: .window(window.id)
+                ))
+            } else {
+                targets.append(LoadTarget(
+                    index: index,
+                    cellWindowID: window.id,
+                    size: size,
+                    hadCached: false,
+                    kind: .window(window.id)
+                ))
+            }
         }
         guard !targets.isEmpty else { return }
 
-        let maxConc = maxConcurrentCaptures
-        Task { [weak self] in
-            guard let self else { return }
-            let service = ThumbnailService.shared
+        // Prioritize uncached items first, then closest to the active selection so the user's
+        // focus target and immediate neighbors sharpen before offscreen/distant rows.
+        let focusIdx = selectedIndex
+        targets.sort { lhs, rhs in
+            if lhs.hadCached != rhs.hadCached {
+                return !lhs.hadCached
+            }
+            let dl = abs(lhs.index - focusIdx)
+            let dr = abs(rhs.index - focusIdx)
+            if dl != dr { return dl < dr }
+            return lhs.index < rhs.index
+        }
 
-            await withTaskGroup(of: (Int, CGWindowID, NSImage?).self) { group in
+        let maxConc = maxConcurrentCaptures
+        thumbnailLoadTask = Task { [weak self] in
+            guard let self else { return }
+
+            func fetchImage(for target: LoadTarget) async -> CGImage? {
+                switch target.kind {
+                case .window(let wid):
+                    return await service.thumbnail(windowID: wid, pixelSize: target.size)
+                case .activeBrowserTab(let tab, let title, let captureWID):
+                    if let cg = await service.thumbnail(windowID: captureWID, pixelSize: target.size, tier: .preview) {
+                        TabPreviewCache.shared.store(cg, for: tab, title: title)
+                        return cg
+                    }
+                    return await TabPreviewCache.shared.loadImage(for: tab, title: title)
+                case .cachedBrowserTab(let tab, let title):
+                    return await TabPreviewCache.shared.loadImage(for: tab, title: title)
+                }
+            }
+
+            await withTaskGroup(of: (Int, CGWindowID, CGImage?, Bool).self) { group in
                 var nextIdx = 0
                 let initialCount = min(maxConc, targets.count)
                 while nextIdx < initialCount {
                     let target = targets[nextIdx]
                     nextIdx += 1
                     group.addTask {
-                        let image = await service.thumbnail(windowID: target.id, pixelSize: target.size)
-                        return (target.index, target.id, image.map { NSImage(cgImage: $0, size: .zero) })
+                        let image = await fetchImage(for: target)
+                        return (target.index, target.cellWindowID, image, target.hadCached)
                     }
                 }
 
-                for await (cellIdx, id, image) in group {
-                    guard gen == self.generation else { return }
-                    await MainActor.run {
-                        self.view.applyThumbnail(image, at: cellIdx, windowID: id)
+                for await (cellIdx, id, cgImage, hadCached) in group {
+                    if Task.isCancelled || gen != self.generation {
+                        group.cancelAll()
+                        return
                     }
-                    if nextIdx < targets.count {
+                    if cgImage != nil || !hadCached {
+                        await MainActor.run {
+                            guard gen == self.generation else { return }
+                            self.view.applyThumbnail(cgImage, at: cellIdx, windowID: id, scale: scale)
+                        }
+                    }
+                    if nextIdx < targets.count, !Task.isCancelled, gen == self.generation {
                         let target = targets[nextIdx]
                         nextIdx += 1
                         group.addTask {
-                            let image = await service.thumbnail(windowID: target.id, pixelSize: target.size)
-                            return (target.index, target.id, image.map { NSImage(cgImage: $0, size: .zero) })
+                            let image = await fetchImage(for: target)
+                            return (target.index, target.cellWindowID, image, target.hadCached)
                         }
                     }
                 }

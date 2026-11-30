@@ -1,9 +1,11 @@
 import AppKit
 import Carbon.HIToolbox
 
-enum SwitcherKey {
+enum SwitcherKey: Equatable {
     case next
     case previous
+    case moveUp
+    case moveDown
     case sameAppNext
     case sameAppPrevious
     case closeWindow
@@ -13,6 +15,10 @@ enum SwitcherKey {
     case pinOnTop
     case moveToNextDisplay
     case toggleBrowserTabs
+    case startQuickLocate
+    case quickLocateChar(Character)
+    case quickLocateBackspace
+    case quickLocateCycleMatch(backwards: Bool)
     case escape
     case commit
     case snapLeft
@@ -25,7 +31,7 @@ enum SwitcherKey {
         switch self {
         case .next, .previous, .sameAppNext, .sameAppPrevious:
             return true
-        case .closeWindow, .minimizeWindow, .quitApp, .quickLook, .pinOnTop, .moveToNextDisplay, .toggleBrowserTabs, .escape, .commit, .snapLeft, .snapRight, .snapUp, .snapDown, .snapCenter:
+        default:
             return false
         }
     }
@@ -81,6 +87,13 @@ final class HotKeyInterceptor {
     }
 
     private func updateNativeOverride() {
+        // Safety guard: NEVER disable macOS native ⌘Tab unless our CGEventTap is
+        // actively installed and Accessibility is granted, otherwise losing permission
+        // would leave the user unable to use ⌘Tab at all.
+        guard tap != nil, Permissions.accessibilityGranted else {
+            NativeCommandTabManager.restore()
+            return
+        }
         NativeCommandTabManager.update(
             overrideEnabled: overrideCommandTab,
             primaryShortcut: primaryShortcut,
@@ -101,6 +114,12 @@ final class HotKeyInterceptor {
     var isSwitcherVisible: Bool {
         get { visibility.value }
         set { visibility.value = newValue }
+    }
+
+    private let quickLocateState = Visibility()
+    var isQuickLocating: Bool {
+        get { quickLocateState.value }
+        set { quickLocateState.value = newValue }
     }
 
     final class Visibility: @unchecked Sendable {
@@ -151,6 +170,7 @@ final class HotKeyInterceptor {
         )
 
         guard let tap else {
+            NativeCommandTabManager.restore()
             return false
         }
 
@@ -159,6 +179,7 @@ final class HotKeyInterceptor {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         runLoopSource = source
+        updateNativeOverride()
         return true
     }
 
@@ -377,11 +398,16 @@ final class HotKeyInterceptor {
 
     /// Re-enables or re-installs the CGEventTap if macOS disabled it (e.g. after sleep/wake or timeout).
     func ensureTapActive() {
+        if !Permissions.accessibilityGranted {
+            NativeCommandTabManager.restore()
+            return
+        }
         if let tap {
             if !CGEvent.tapIsEnabled(tap: tap) {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
-        } else if Permissions.accessibilityGranted {
+            updateNativeOverride()
+        } else {
             _ = install()
         }
     }
@@ -393,6 +419,7 @@ final class HotKeyInterceptor {
         holdModifierHeld = false
         lastDispatchedKey = nil
         isSwitcherVisible = false
+        isQuickLocating = false
     }
 
     // MARK: - Hardware Modifier Release Poller (60Hz / 15ms)
@@ -442,13 +469,30 @@ final class HotKeyInterceptor {
 
     // MARK: - CGEventTap processing
 
+    private static func modifierFlags(from cgFlags: CGEventFlags) -> NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if cgFlags.contains(.maskCommand) { flags.insert(.command) }
+        if cgFlags.contains(.maskAlternate) { flags.insert(.option) }
+        if cgFlags.contains(.maskControl) { flags.insert(.control) }
+        if cgFlags.contains(.maskShift) { flags.insert(.shift) }
+        return flags
+    }
+
     private func consume(type: CGEventType, event: CGEvent) -> Bool? {
+        // Fast path for tap-disabled recovery before touching AppKit state.
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return nil
+        }
+
+        // Direct zero-allocation extraction from CGEvent (avoids NSEvent(cgEvent:) on every OS keystroke).
+        let flags = Self.modifierFlags(from: event.flags)
+
         // If a ShortcutRecorderView in Preferences is actively recording, pass keys through to it
         if isRecordingShortcut {
             if let recorder = NSApp.keyWindow?.firstResponder as? ShortcutRecorderView,
                type == .keyDown {
                 let keycode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-                let flags = (NSEvent(cgEvent: event)?.modifierFlags ?? []).intersection(Self.chordMask)
                 if (keycode == KeyCode.tab || keycode == KeyCode.grave) && flags.contains(.command) {
                     DispatchQueue.main.async {
                         recorder.recordCustom(Shortcut(modifiers: flags, keyCode: keycode))
@@ -459,15 +503,8 @@ final class HotKeyInterceptor {
             return nil
         }
 
-        guard let nsEvent = NSEvent(cgEvent: event) else { return nil }
-
         switch type {
-        case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            return nil
-
         case .flagsChanged:
-            let flags = nsEvent.modifierFlags
             let currentChord = flags.intersection([.command, .option, .control])
 
             if isSwitcherVisible || activeRole != .none {
@@ -488,31 +525,32 @@ final class HotKeyInterceptor {
             return nil
 
         case .keyUp:
+            guard isSwitcherVisible || activeRole != .none else { return nil }
             let keycode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-            if isSwitcherVisible || activeRole != .none {
-                if [KeyCode.tab, KeyCode.grave].contains(keycode)
-                    || (keycode == KeyCode.s && FeaturePreferences.browserTabsShortcutEnabled) {
-                    return true
+            if modifierKeyCodes.contains(keycode) || keycode == 54 {
+                let currentChord = flags.intersection([.command, .option, .control])
+                let holdMod = holdModifierForRole(activeRole)
+                let holdKeyReleased = currentChord.isEmpty || (!holdMod.isEmpty && flags.intersection(holdMod).isEmpty)
+                if holdKeyReleased {
+                    stopModifierReleasePolling()
+                    activeRole = .none
+                    activeHoldModifier = []
+                    holdModifierHeld = false
+                    dispatchCommit()
+                    return nil
                 }
-                if [54, 55, 56, 57, 58, 59, 60, 61].contains(keycode) {
-                    let currentChord = nsEvent.modifierFlags.intersection([.command, .option, .control])
-                    let holdMod = holdModifierForRole(activeRole)
-                    let holdKeyReleased = currentChord.isEmpty || (!holdMod.isEmpty && nsEvent.modifierFlags.intersection(holdMod).isEmpty)
-                    if holdKeyReleased {
-                        stopModifierReleasePolling()
-                        activeRole = .none
-                        activeHoldModifier = []
-                        holdModifierHeld = false
-                        dispatchCommit()
-                        return nil
-                    }
-                }
+            }
+            if isQuickLocating {
+                return true
+            }
+            if keycode == KeyCode.tab || keycode == KeyCode.grave || keycode == KeyCode.quote
+                || (keycode == KeyCode.s && FeaturePreferences.browserTabsShortcutEnabled) {
+                return true
             }
             return nil
 
         case .keyDown:
-            let flags = nsEvent.modifierFlags
-            let pressed = flags.intersection(Self.chordMask)
+            let pressed = flags
             let keycode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
 
             if keycode == VK.escape, activeRole != .none || isSwitcherVisible {
@@ -525,7 +563,40 @@ final class HotKeyInterceptor {
                 if keycode == KeyCode.returnKey {
                     return dispatch(.commit)
                 }
-                // Arrow keys: either window snapping (if enabled) or natural selection rotation
+
+                // `'` Quick Locate typing mode: route keycodes straight to locate matcher
+                // without triggering single-letter actions (W/M/S/D/P/Q) or leaking to underlying apps.
+                if isQuickLocating {
+                    if keycode == KeyCode.delete {
+                        return dispatch(.quickLocateBackspace)
+                    }
+                    if keycode == KeyCode.quote || keycode == KeyCode.tab {
+                        return dispatch(.quickLocateCycleMatch(backwards: pressed.contains(.shift)))
+                    }
+                    if let ch = KeyCode.locateCharacter(for: keycode) {
+                        return dispatch(.quickLocateChar(ch))
+                    }
+                    if keycode == KeyCode.leftArrow {
+                        return dispatch(.previous)
+                    }
+                    if keycode == KeyCode.rightArrow {
+                        return dispatch(.next)
+                    }
+                    if keycode == KeyCode.upArrow {
+                        return dispatch(.moveUp)
+                    }
+                    if keycode == KeyCode.downArrow {
+                        return dispatch(.moveDown)
+                    }
+                    return true
+                }
+
+                // Enter `'` Quick Locate mode
+                if keycode == KeyCode.quote {
+                    return dispatch(.startQuickLocate)
+                }
+
+                // Arrow keys: either window snapping (if enabled) or true 2D grid navigation
                 if FeaturePreferences.arrowKeySnappingEnabled {
                     if keycode == KeyCode.leftArrow {
                         return dispatch(.snapLeft)
@@ -543,11 +614,17 @@ final class HotKeyInterceptor {
                         return dispatch(.snapCenter)
                     }
                 } else {
-                    if keycode == KeyCode.leftArrow || keycode == KeyCode.upArrow {
+                    if keycode == KeyCode.leftArrow {
                         return dispatch(activeRole == .sameApp ? .sameAppPrevious : .previous)
                     }
-                    if keycode == KeyCode.rightArrow || keycode == KeyCode.downArrow {
+                    if keycode == KeyCode.rightArrow {
                         return dispatch(activeRole == .sameApp ? .sameAppNext : .next)
+                    }
+                    if keycode == KeyCode.upArrow {
+                        return dispatch(.moveUp)
+                    }
+                    if keycode == KeyCode.downArrow {
+                        return dispatch(.moveDown)
                     }
                 }
 
@@ -766,9 +843,18 @@ final class HotKeyInterceptor {
 
         guard let onKey else { return false }
         let now = ProcessInfo.processInfo.systemUptime
+        // Never debounce quick-locate character typing or backspace so fast double-letters
+        // (e.g. 'google, 'slack, rapid backspace) are never dropped.
+        let bypassDebounce: Bool
+        switch key {
+        case .quickLocateChar, .quickLocateBackspace:
+            bypassDebounce = true
+        default:
+            bypassDebounce = false
+        }
         // Debounce duplicate events within 40ms to prevent double-dispatch
         // if both Carbon HotKey and CGEventTap report the same keystroke.
-        if key == lastDispatchedKey && (now - lastDispatchTime) < 0.04 {
+        if !bypassDebounce && key == lastDispatchedKey && (now - lastDispatchTime) < 0.04 {
             return true
         }
         lastDispatchTime = now

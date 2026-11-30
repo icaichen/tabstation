@@ -7,10 +7,35 @@ struct BrowserTabInfo: Hashable {
     let winIndex: Int
     let tabIndex: Int
     let browserName: String
+    let browserBundleID: String
+    /// Real macOS `CGWindowID` of the parent browser window hosting this tab (0 if unresolved).
+    let parentWindowID: CGWindowID
+    /// True when this tab is currently the visible active tab inside `parentWindowID`.
+    let isActiveTab: Bool
+    /// Precomputed host domain so grid layout & cell rendering never re-parse `URL(string:)`.
+    let domain: String
 
-    var domain: String {
-        guard let u = URL(string: url), let host = u.host else { return "" }
-        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    init(
+        url: String,
+        winIndex: Int,
+        tabIndex: Int,
+        browserName: String,
+        browserBundleID: String = "",
+        parentWindowID: CGWindowID = 0,
+        isActiveTab: Bool = false
+    ) {
+        self.url = url
+        self.winIndex = winIndex
+        self.tabIndex = tabIndex
+        self.browserName = browserName
+        self.browserBundleID = browserBundleID
+        self.parentWindowID = parentWindowID
+        self.isActiveTab = isActiveTab
+        if let u = URL(string: url), let host = u.host {
+            self.domain = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        } else {
+            self.domain = ""
+        }
     }
 }
 

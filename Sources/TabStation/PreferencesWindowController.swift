@@ -84,9 +84,9 @@ final class ShortcutRowView: NSView {
 
         wantsLayer = true
         layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.5
-        layer?.borderColor = NSColor.separatorColor.cgColor
-        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        updateCardColors()
 
         titleLabel.stringValue = role.title
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -157,6 +157,21 @@ final class ShortcutRowView: NSView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateCardColors()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateCardColors()
+    }
+
+    private func updateCardColors() {
+        layer?.borderColor = NSColor.separatorColor.resolvedCGColor(for: effectiveAppearance)
+        layer?.backgroundColor = NSColor.controlBackgroundColor.resolvedCGColor(for: effectiveAppearance)
+    }
 
     func setShortcut(_ shortcut: Shortcut, scope: WindowScope) {
         recorder.setShortcut(shortcut)
@@ -822,13 +837,7 @@ final class PreferencesWindowController: NSWindowController {
     }
 
     private func makeSectionCard(title: String, rows: [NSView]) -> NSView {
-        let box = NSView()
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 11
-        box.layer?.cornerCurve = .continuous
-        box.layer?.borderWidth = 0.5
-        box.layer?.borderColor = NSColor.separatorColor.cgColor
-        box.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        let box = DynamicCardView(cornerRadius: 11)
         box.translatesAutoresizingMaskIntoConstraints = false
 
         let header = NSTextField(labelWithString: title.uppercased())
@@ -1226,6 +1235,7 @@ final class PreferencesWindowController: NSWindowController {
 
     @objc private func toggleShowMinimized(_ sender: NSSwitch) {
         UserDefaults.standard.set(sender.state == .on, forKey: "TabStation.showMinimized")
+        WindowListCache.shared.invalidateAndPrewarm()
         onGeneralChange?()
     }
 

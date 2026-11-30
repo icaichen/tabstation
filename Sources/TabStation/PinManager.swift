@@ -12,8 +12,11 @@ private final class LiveMirrorStream: NSObject, SCStreamOutput, SCStreamDelegate
     private var stream: SCStream?
     private var scWindow: SCWindow?
     private var isStopped = false
+    private var pendingFrame: AnyObject?
+    private var frameDispatchScheduled = false
 
-    var onFrame: ((CGImage) -> Void)?
+    /// Delivers a GPU-backed frame (`IOSurface` when available, else `CGImage`) ready for `CALayer.contents`.
+    var onFrame: ((AnyObject) -> Void)?
     var onStateChange: ((Bool) -> Void)?
 
     private func withLock<T>(_ body: () -> T) -> T {
@@ -76,6 +79,8 @@ private final class LiveMirrorStream: NSObject, SCStreamOutput, SCStreamDelegate
             let current = stream
             stream = nil
             scWindow = nil
+            pendingFrame = nil
+            frameDispatchScheduled = false
             onFrame = nil
             onStateChange = nil
             return current
@@ -122,16 +127,41 @@ private final class LiveMirrorStream: NSObject, SCStreamOutput, SCStreamDelegate
         }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        var cgImage: CGImage?
-        guard VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImage) == noErr,
-              let image = cgImage else {
-            return
+
+        // Prefer zero-copy IOSurface directly on CALayer.contents; fall back to CGImage if absent.
+        let frameObject: AnyObject
+        if let ioSurface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() {
+            frameObject = ioSurface
+        } else {
+            var cgImage: CGImage?
+            guard VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImage) == noErr,
+                  let image = cgImage else {
+                return
+            }
+            frameObject = image
         }
+
+        // Coalesce pending frames so slow main-thread ticks never build a frame backlog.
+        let shouldSchedule = withLock { () -> Bool in
+            guard !isStopped else { return false }
+            pendingFrame = frameObject
+            if frameDispatchScheduled { return false }
+            frameDispatchScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let callback = self.withLock { self.isStopped ? nil : self.onFrame }
-            callback?(image)
+            let (callback, frame) = self.withLock { () -> (((AnyObject) -> Void)?, AnyObject?) in
+                self.frameDispatchScheduled = false
+                let latest = self.pendingFrame
+                self.pendingFrame = nil
+                return (self.isStopped ? nil : self.onFrame, latest)
+            }
+            if let frame {
+                callback?(frame)
+            }
         }
     }
 
@@ -215,7 +245,8 @@ final class PinnedWindowContentView: NSView {
         liveDot.toolTip = L10n.t("Connecting ScreenCaptureKit stream…", "正在连接 ScreenCaptureKit 实时画面流…")
         titleBar.addSubview(liveDot)
 
-        iconView.image = NSRunningApplication(processIdentifier: windowInfo.pid)?.icon
+        let cachedIcon = IconCache.shared.icon(bundleID: windowInfo.bundleID, pid: windowInfo.pid)
+        iconView.image = cachedIcon
         iconView.imageScaling = .scaleProportionallyUpOrDown
         titleBar.addSubview(iconView)
 
@@ -274,7 +305,7 @@ final class PinnedWindowContentView: NSView {
         mirrorHost.layer?.cornerRadius = 8
         mirrorHost.layer?.cornerCurve = .continuous
 
-        fallbackIconView.image = NSRunningApplication(processIdentifier: windowInfo.pid)?.icon
+        fallbackIconView.image = cachedIcon
         fallbackIconView.imageScaling = .scaleProportionallyUpOrDown
         mirrorHost.addSubview(fallbackIconView)
 
@@ -359,19 +390,29 @@ final class PinnedWindowContentView: NSView {
 
         Task { [weak self] in
             guard let self else { return }
+            // Paint any cached frame synchronously before SCStream finishes starting.
+            if let cached = ThumbnailService.shared.bestCachedImage(windowID: targetInfo.id, preferredTier: .preview) {
+                await MainActor.run {
+                    if self.mirrorHost.layer?.contents == nil {
+                        self.renderFrame(cached.image)
+                    }
+                }
+            }
+
             guard let scWindow = await ThumbnailService.shared.shareableWindow(for: targetInfo) else {
                 await self.loadFallbackSnapshot(windowID: targetInfo.id, pixelSize: initialSize)
                 return
             }
 
-            // Paint a quick initial frame immediately while SCStream completes startup.
-            await self.loadFallbackSnapshot(windowID: scWindow.windowID, pixelSize: initialSize)
-            await self.liveStream.start(scWindow: scWindow, pixelSize: initialSize)
+            // Start SCStream immediately in parallel with a fallback snapshot so live frames begin ~150ms sooner.
+            async let snapshotTask: Void = self.loadFallbackSnapshot(windowID: scWindow.windowID, pixelSize: initialSize)
+            async let streamTask: Void = self.liveStream.start(scWindow: scWindow, pixelSize: initialSize)
+            _ = await (snapshotTask, streamTask)
         }
     }
 
     @MainActor
-    private func renderFrame(_ image: CGImage) {
+    private func renderFrame(_ image: AnyObject) {
         fallbackIconView.isHidden = true
         CATransaction.begin()
         CATransaction.setDisableActions(true)

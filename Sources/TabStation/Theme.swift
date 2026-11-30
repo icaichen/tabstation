@@ -8,17 +8,19 @@ enum Theme {
     static let iconTileCornerRadius: CGFloat = 15
     static let panelBorderWidth: CGFloat = 0.5
 
+    private static let graphiteAccent = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.90)
+            : NSColor.black.withAlphaComponent(0.85)
+    }
+
     /// Accent color driven by AppearancePreferences (or nil when Graphite/neutral glass is chosen).
     static var accent: NSColor {
         switch AppearancePreferences.accentColorChoice {
         case .system:
             return NSColor.controlAccentColor
         case .graphite:
-            return NSColor(name: nil) { appearance in
-                isDark(appearance)
-                    ? NSColor.white.withAlphaComponent(0.90)
-                    : NSColor.black.withAlphaComponent(0.85)
-            }
+            return graphiteAccent
         case .blue:
             return NSColor.systemBlue
         case .purple:
@@ -52,12 +54,10 @@ enum Theme {
     }
 
     /// Hairline specular edge around the outer HUD container.
-    static var panelBorder: NSColor {
-        NSColor(name: nil) { appearance in
-            isDark(appearance)
-                ? NSColor.white.withAlphaComponent(0.16)
-                : NSColor.black.withAlphaComponent(0.10)
-        }
+    static let panelBorder: NSColor = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.16)
+            : NSColor.black.withAlphaComponent(0.10)
     }
 
     /// Solid / tinted backing color behind or instead of glass/vibrancy.
@@ -88,90 +88,76 @@ enum Theme {
     }
 
     /// Subtle backing for a thumbnail card surface (adaptive to Light/Dark).
-    static var cardBackground: NSColor {
-        NSColor(name: nil) { appearance in
-            isDark(appearance)
-                ? NSColor.white.withAlphaComponent(0.05)
-                : NSColor.black.withAlphaComponent(0.04)
-        }
+    static let cardBackground: NSColor = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.05)
+            : NSColor.black.withAlphaComponent(0.04)
     }
 
     /// Hairline border around an unselected thumbnail card.
-    static var cellBorder: NSColor {
-        NSColor(name: nil) { appearance in
-            isDark(appearance)
-                ? NSColor.white.withAlphaComponent(0.12)
-                : NSColor.black.withAlphaComponent(0.09)
-        }
+    static let cellBorder: NSColor = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.12)
+            : NSColor.black.withAlphaComponent(0.09)
+    }
+
+    private static let neutralSelectionFill: NSColor = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.14)
+            : NSColor.black.withAlphaComponent(0.08)
     }
 
     /// Subtle translucent plate behind the selected item (Apple Cmd+Tab / AltTab style).
     static var selectionFill: NSColor {
+        if isNeutralHighlight { return neutralSelectionFill }
         let base = accent
         return NSColor(name: nil) { appearance in
             let dark = isDark(appearance)
-            if isNeutralHighlight {
-                return dark
-                    ? NSColor.white.withAlphaComponent(0.14)
-                    : NSColor.black.withAlphaComponent(0.08)
-            }
             return base.withAlphaComponent(dark ? 0.22 : 0.15)
         }
     }
 
     /// Crisp hairline ring around the selected item (borderless for Apple Graphite look).
     static var selectionBorder: NSColor {
+        if isNeutralHighlight { return .clear }
         let base = accent
         return NSColor(name: nil) { appearance in
             let dark = isDark(appearance)
-            if isNeutralHighlight {
-                return .clear
-            }
             return base.withAlphaComponent(dark ? 0.78 : 0.72)
         }
     }
 
     /// Soft icon-well backing for minimized/windowless fallback tiles.
-    static var fallbackTileBackground: NSColor {
-        NSColor(name: nil) { appearance in
-            isDark(appearance)
-                ? NSColor.white.withAlphaComponent(0.07)
-                : NSColor.black.withAlphaComponent(0.05)
-        }
+    static let fallbackTileBackground: NSColor = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.07)
+            : NSColor.black.withAlphaComponent(0.05)
     }
 
     /// Small app-icon corner badge backing inside a thumbnail card.
-    static var badgeBackground: NSColor {
-        NSColor(name: nil) { appearance in
-            isDark(appearance)
-                ? NSColor(calibratedWhite: 0.14, alpha: 0.88)
-                : NSColor(calibratedWhite: 0.98, alpha: 0.92)
-        }
+    static let badgeBackground: NSColor = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor(calibratedWhite: 0.14, alpha: 0.88)
+            : NSColor(calibratedWhite: 0.98, alpha: 0.92)
     }
 
-    static var badgeBorder: NSColor {
-        NSColor(name: nil) { appearance in
-            isDark(appearance)
-                ? NSColor.white.withAlphaComponent(0.22)
-                : NSColor.black.withAlphaComponent(0.12)
-        }
+    static let badgeBorder: NSColor = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.22)
+            : NSColor.black.withAlphaComponent(0.12)
     }
 
     /// Hover quick-action pill colors.
-    static var hoverPillBackground: NSColor {
-        NSColor(name: nil) { appearance in
-            isDark(appearance)
-                ? NSColor(calibratedWhite: 0.10, alpha: 0.88)
-                : NSColor(calibratedWhite: 0.99, alpha: 0.94)
-        }
+    static let hoverPillBackground: NSColor = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor(calibratedWhite: 0.10, alpha: 0.88)
+            : NSColor(calibratedWhite: 0.99, alpha: 0.94)
     }
 
-    static var hoverPillBorder: NSColor {
-        NSColor(name: nil) { appearance in
-            isDark(appearance)
-                ? NSColor.white.withAlphaComponent(0.20)
-                : NSColor.black.withAlphaComponent(0.12)
-        }
+    static let hoverPillBorder: NSColor = NSColor(name: nil) { appearance in
+        isDark(appearance)
+            ? NSColor.white.withAlphaComponent(0.20)
+            : NSColor.black.withAlphaComponent(0.12)
     }
 
     static var hoverPillText: NSColor {
@@ -234,6 +220,37 @@ extension NSColor {
     }
 }
 
+/// Reusable Settings/Onboarding card container whose border and fill automatically
+/// re-resolve when macOS switches between Light and Dark Mode.
+final class DynamicCardView: NSView {
+    init(cornerRadius: CGFloat = 11) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+        updateColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateColors()
+    }
+
+    private func updateColors() {
+        layer?.borderColor = NSColor.separatorColor.resolvedCGColor(for: effectiveAppearance)
+        layer?.backgroundColor = NSColor.controlBackgroundColor.resolvedCGColor(for: effectiveAppearance)
+    }
+}
+
 /// Shared adaptive backdrop surface supporting true macOS 26+ Liquid Glass (`NSGlassEffectView`),
 /// Clear Glass, Solid matte studio surface, and pre-macOS 26 vibrancy fallback.
 final class GlassSurfaceView: NSView {
@@ -293,13 +310,32 @@ final class GlassSurfaceView: NSView {
         }
     }
 
+    private struct AppliedSignature: Equatable {
+        let isDark: Bool
+        let style: TabStation.BackgroundStyle
+        let opacityMilli: Int
+        let appearanceName: NSAppearance.Name
+    }
+
+    private var lastAppliedSignature: AppliedSignature?
+
     func applyAppearance() {
         let appearance = Theme.resolvedAppearance(for: self)
-        self.appearance = appearance
         let style = AppearancePreferences.backgroundStyle
         let opacity = CGFloat(AppearancePreferences.panelOpacity)
         let dark = Theme.isDark(appearance)
+        let sig = AppliedSignature(
+            isDark: dark,
+            style: style,
+            opacityMilli: Int((opacity * 1000).rounded()),
+            appearanceName: appearance.name
+        )
+        if lastAppliedSignature == sig {
+            return
+        }
+        lastAppliedSignature = sig
 
+        self.appearance = appearance
         solidBackdrop.layer?.borderColor = Theme.panelBorder.resolvedCGColor(for: appearance)
 
         if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {

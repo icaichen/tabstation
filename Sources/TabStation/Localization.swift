@@ -1,33 +1,69 @@
 import Foundation
 
-/// User-selectable interface language for AltDeck, persisted in UserDefaults.
+/// User-selectable interface language for AltDeck, persisted in UserDefaults with an
+/// in-memory cache so hot-path `L10n.t(...)` calls have zero CFPreferences overhead.
 enum AppLanguage: String, CaseIterable {
     case system = "system"
     case en = "en"
     case zhHans = "zh-Hans"
 
     private static let storeKey = "TabStation.appLanguage"
+    private static let lock = NSLock()
+    private static var cachedCurrent: AppLanguage?
+    private static var cachedResolved: AppLanguage?
 
     static var current: AppLanguage {
         get {
-            guard let raw = UserDefaults.standard.string(forKey: storeKey),
-                  let lang = AppLanguage(rawValue: raw) else {
-                return .system
+            lock.lock()
+            if let cached = cachedCurrent {
+                lock.unlock()
+                return cached
             }
-            return lang
+            lock.unlock()
+
+            let loaded: AppLanguage
+            if let raw = UserDefaults.standard.string(forKey: storeKey),
+               let lang = AppLanguage(rawValue: raw) {
+                loaded = lang
+            } else {
+                loaded = .system
+            }
+            lock.lock()
+            cachedCurrent = loaded
+            lock.unlock()
+            return loaded
         }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: storeKey)
+            lock.lock()
+            cachedCurrent = newValue
+            cachedResolved = nil
+            lock.unlock()
             NotificationCenter.default.post(name: .tabStationAppearanceChanged, object: nil)
         }
     }
 
     /// Resolves `.system` against the user's macOS preferred language list.
     static var resolved: AppLanguage {
+        lock.lock()
+        if let cached = cachedResolved {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
         let lang = current
-        guard lang == .system else { return lang }
-        let preferred = Locale.preferredLanguages.first?.lowercased() ?? "en"
-        return preferred.hasPrefix("zh") ? .zhHans : .en
+        let res: AppLanguage
+        if lang == .system {
+            let preferred = Locale.preferredLanguages.first?.lowercased() ?? "en"
+            res = preferred.hasPrefix("zh") ? .zhHans : .en
+        } else {
+            res = lang
+        }
+        lock.lock()
+        cachedResolved = res
+        lock.unlock()
+        return res
     }
 
     var title: String {

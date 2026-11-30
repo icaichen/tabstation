@@ -168,10 +168,12 @@ enum WindowActivator {
             app.unhide()
         }
         activateApplication(app)
+        let targetCGWindowID = window.browserTab?.parentWindowID ?? 0
+        let raiseWindowID = targetCGWindowID > 0 ? targetCGWindowID : window.id
         var psn = ProcessSerialNumber()
         if GetProcessForPID(window.pid, &psn) == noErr {
-            _ = slpsSetFrontProcessWithOptions?(&psn, window.id, 0x200)
-            makeKeyWindow(&psn, window.id)
+            _ = slpsSetFrontProcessWithOptions?(&psn, raiseWindowID, 0x200)
+            makeKeyWindow(&psn, raiseWindowID)
         }
 
         // 2. Single-pass AX unminimize + raise + focus off the main UI thread (never double-queries AX).
@@ -192,10 +194,14 @@ enum WindowActivator {
                     if !app.isActive {
                         activateApplication(app)
                         activateViaLaunchServices(app) {
-                            focusSpecificWindow(window: window, axWindow: axWin)
+                            DispatchQueue.global(qos: .userInteractive).async {
+                                focusSpecificWindow(window: window, axWindow: axWin)
+                            }
                         }
                     } else {
-                        focusSpecificWindow(window: window, axWindow: axWin)
+                        DispatchQueue.global(qos: .userInteractive).async {
+                            focusSpecificWindow(window: window, axWindow: axWin)
+                        }
                     }
                 }
             } else {
@@ -204,7 +210,9 @@ enum WindowActivator {
                     if !app.isActive {
                         activateApplication(app)
                         activateViaLaunchServices(app) {
-                            focusSpecificWindow(window: window, axWindow: axWin)
+                            DispatchQueue.global(qos: .userInteractive).async {
+                                focusSpecificWindow(window: window, axWindow: axWin)
+                            }
                         }
                     }
                 }
@@ -258,15 +266,18 @@ enum WindowActivator {
     }
 
     /// Matches the CoreGraphics window ID against the AX window list using _AXUIElementGetWindow.
+    /// For virtual browser tab entries, automatically resolves to the real parent browser window.
     static func findAXWindow(in window: WindowInfo) -> AXUIElement? {
-        guard window.id > 0 else { return nil }
+        let parentWID = window.browserTab?.parentWindowID ?? 0
+        let targetWID = parentWID > 0 ? parentWID : window.id
+        guard targetWID > 0 else { return nil }
         let app = AXUIElementCreateApplication(window.pid)
         var value: CFTypeRef?
         if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
            let windows = value as? [AXUIElement] {
             for axWindow in windows {
                 var wid: CGWindowID = 0
-                if _AXUIElementGetWindow(axWindow, &wid) == .success, wid > 0, wid == window.id {
+                if _AXUIElementGetWindow(axWindow, &wid) == .success, wid > 0, wid == targetWID {
                     return axWindow
                 }
             }
@@ -278,7 +289,7 @@ enum WindowActivator {
            let children = childrenVal as? [AXUIElement] {
             for child in children {
                 var wid: CGWindowID = 0
-                if _AXUIElementGetWindow(child, &wid) == .success, wid > 0, wid == window.id {
+                if _AXUIElementGetWindow(child, &wid) == .success, wid > 0, wid == targetWID {
                     return child
                 }
             }

@@ -49,8 +49,8 @@ struct SwitcherGridLayout {
             maxContentWidth: maxContentWidth
         )
 
-        if autoAdjustSize {
-            for candidateScale in scales {
+        if autoAdjustSize && chosen.contentSize.height > maxContentHeight {
+            for candidateScale in scales.dropFirst() {
                 let candidate = layoutAtScale(
                     candidateScale,
                     aspectRatios: aspectRatios,
@@ -106,6 +106,7 @@ struct SwitcherGridLayout {
         let rows = packBalancedRows(widths: widths, spacing: spacingX, maxRowWidth: effectiveMaxW)
 
         var rowWidths: [CGFloat] = []
+        rowWidths.reserveCapacity(rows.count)
         for row in rows {
             let sumW = row.reduce(CGFloat(0)) { $0 + widths[$1] }
             let totalGap = spacingX * CGFloat(max(0, row.count - 1))
@@ -198,29 +199,13 @@ private final class FlippedGridDocumentView: NSView {
 }
 
 /// The switcher's content view: translucent customizable HUD panel with an auto-scaling,
-/// multi-row balanced grid and crisp single-line footer/title strip.
+/// multi-row balanced grid, pooled cell reuse, frame-0 cached thumbnails, and cached footer chrome.
 final class SwitcherView: NSView {
 
     private let surfaceView = GlassSurfaceView(cornerRadius: Theme.panelCornerRadius)
 
     private let scrollView = NSScrollView()
     private let documentView = FlippedGridDocumentView()
-
-    private let selectedTitleLabel: NSTextField = {
-        let label = NSTextField(labelWithString: "")
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.textColor = .labelColor
-        label.alignment = .center
-        label.lineBreakMode = .byTruncatingMiddle
-        label.maximumNumberOfLines = 1
-        label.cell?.usesSingleLineMode = true
-        label.isEditable = false
-        label.isSelectable = false
-        label.drawsBackground = false
-        label.isBezeled = false
-        label.isHidden = true
-        return label
-    }()
 
     private let footerLabel: NSTextField = {
         let label = NSTextField(labelWithString: "")
@@ -252,6 +237,9 @@ final class SwitcherView: NSView {
     }()
 
     private var cells: [WindowItemView] = []
+    private var cellPool: [WindowItemView] = []
+    private let maxPooledCells = 80
+
     private var items: [SwitcherItem] = []
     private var selectedIndex = 0
     private var currentStyle: DisplayStyle = .current
@@ -272,6 +260,15 @@ final class SwitcherView: NSView {
     private var mouseAnchorOnPresent: NSPoint = .zero
     private var hasMouseMovedSincePresent = true
 
+    // Cached footer measurement so CoreText layout never runs on Tab/hover selection moves.
+    private struct FooterCacheKey: Equatable {
+        let hints: [String]
+        let maxWidth: Int
+        let isDark: Bool
+    }
+    private var footerCacheKey: FooterCacheKey?
+    private var cachedFooterString: NSAttributedString?
+
     var onActivate: ((Int) -> Void)?
     var onHover: ((Int) -> Void)?
     var onCloseWindow: ((Int) -> Void)?
@@ -282,15 +279,20 @@ final class SwitcherView: NSView {
 
     var notices: [String] = [] {
         didSet {
-            updateChromeLabels()
-            needsLayout = true
+            if oldValue != notices {
+                updateNoticeLabel()
+                needsLayout = true
+            }
         }
     }
 
     var hints: [String] = [] {
         didSet {
-            updateChromeLabels()
-            needsLayout = true
+            if oldValue != hints {
+                footerCacheKey = nil
+                updateFooterLabel()
+                needsLayout = true
+            }
         }
     }
 
@@ -312,7 +314,6 @@ final class SwitcherView: NSView {
         scrollView.documentView = documentView
         host.addSubview(scrollView)
 
-        host.addSubview(selectedTitleLabel)
         host.addSubview(noticeLabel)
         host.addSubview(footerLabel)
 
@@ -328,11 +329,15 @@ final class SwitcherView: NSView {
         super.viewDidChangeEffectiveAppearance()
         applyBackgroundPreferences()
         cells.forEach { $0.applyPalette() }
-        updateChromeLabels()
+        footerCacheKey = nil
+        updateFooterLabel()
     }
 
     func applyBackgroundPreferences() {
-        appearance = Theme.resolvedAppearance(for: self)
+        let targetAppearance = Theme.resolvedAppearance(for: self)
+        if appearance !== targetAppearance {
+            appearance = targetAppearance
+        }
         surfaceView.applyAppearance()
     }
 
@@ -344,7 +349,8 @@ final class SwitcherView: NSView {
         availableWidth: CGFloat = 1280,
         notice: [String],
         style: DisplayStyle = .current,
-        size: ThumbnailSize = .current
+        size: ThumbnailSize = .current,
+        backingScale: CGFloat = 2.0
     ) {
         self.items = items
         self.notices = notice
@@ -370,8 +376,9 @@ final class SwitcherView: NSView {
         )
 
         applyBackgroundPreferences()
-        rebuildCells()
-        updateChromeLabels()
+        syncCells(backingScale: backingScale)
+        updateNoticeLabel()
+        updateFooterLabel()
     }
 
     private var horizontalPadding: CGFloat {
@@ -386,7 +393,7 @@ final class SwitcherView: NSView {
     }
 
     private var bottomPadding: CGFloat {
-        currentStyle == .iconsOnly ? 14 : 14
+        14
     }
 
     private func chromeVerticalOverhead(itemCount: Int, noticeCount: Int) -> CGFloat {
@@ -404,38 +411,118 @@ final class SwitcherView: NSView {
         currentStyle != .iconsOnly && AppearancePreferences.showFooterHints
     }
 
-    private func rebuildCells() {
-        cells.forEach { $0.removeFromSuperview() }
-        cells = items.enumerated().map { index, item in
-            let cell = WindowItemView(
-                info: item.window,
-                caption: item.caption,
-                appIcon: item.icon,
-                style: currentStyle
-            )
-            cell.onActivate = { [weak self] in self?.onActivate?(index) }
-            cell.canActivateHover = { [weak self] in
-                self?.allowMouseHover() ?? true
+    /// Reuses existing WindowItemView instances from active cells or pool, painting cached
+    /// thumbnails synchronously on frame 0 so opening the switcher never flashes blank cards.
+    private func syncCells(backingScale: CGFloat) {
+        let canUseThumbnails = currentStyle != .iconsOnly && Permissions.screenRecordingGranted
+
+        // Return excess active cells to the pool.
+        while cells.count > items.count {
+            let extra = cells.removeLast()
+            extra.prepareForPool()
+            extra.removeFromSuperview()
+            if cellPool.count < maxPooledCells {
+                cellPool.append(extra)
             }
-            cell.onHover = { [weak self] _ in
-                guard let self,
-                      FeaturePreferences.hoverSelectEnabled,
-                      self.allowMouseHover(),
-                      self.selectedIndex != index
-                else { return }
-                self.setSelection(index, animated: false)
-                self.onHover?(index)
-            }
-            cell.onClose = { [weak self] in self?.onCloseWindow?(index) }
-            cell.onSnapLeft = { [weak self] in self?.onSnapLeft?(index) }
-            cell.onSnapRight = { [weak self] in self?.onSnapRight?(index) }
-            cell.onSnapPopover = { [weak self] anchor in self?.onSnapPopover?(index, anchor) }
-            cell.onPin = { [weak self] in self?.onPinWindow?(index) }
-            documentView.addSubview(cell)
-            return cell
         }
+
+        // Reuse existing cells in place, or pop from pool / allocate as needed.
+        for (index, item) in items.enumerated() {
+            var initialThumb: CGImage? = nil
+            var showFallbackImmediately = false
+
+            if currentStyle != .iconsOnly {
+                if let tab = item.window.browserTab {
+                    if let tabImg = TabPreviewCache.shared.cachedImage(for: tab, title: item.window.title) {
+                        initialThumb = tabImg
+                    } else if canUseThumbnails && tab.isActiveTab && tab.parentWindowID > 0,
+                              let activeImg = ThumbnailService.shared.bestCachedImage(
+                                  windowID: tab.parentWindowID,
+                                  preferredTier: .thumbnail
+                              ) {
+                        initialThumb = activeImg.image
+                    } else {
+                        showFallbackImmediately = true
+                    }
+                } else if item.window.id == 0 || !canUseThumbnails {
+                    showFallbackImmediately = true
+                } else if let cached = ThumbnailService.shared.bestCachedImage(
+                    windowID: item.window.id,
+                    preferredTier: .thumbnail
+                ) {
+                    initialThumb = cached.image
+                }
+            }
+
+            let cell: WindowItemView
+            if index < cells.count {
+                cell = cells[index]
+                cell.reconfigure(
+                    info: item.window,
+                    caption: item.caption,
+                    appIcon: item.icon,
+                    style: currentStyle,
+                    initialThumbnail: initialThumb,
+                    scale: backingScale
+                )
+            } else if let pooled = cellPool.popLast() {
+                cell = pooled
+                cell.reconfigure(
+                    info: item.window,
+                    caption: item.caption,
+                    appIcon: item.icon,
+                    style: currentStyle,
+                    initialThumbnail: initialThumb,
+                    scale: backingScale
+                )
+                documentView.addSubview(cell)
+                cells.append(cell)
+            } else {
+                cell = WindowItemView(
+                    info: item.window,
+                    caption: item.caption,
+                    appIcon: item.icon,
+                    style: currentStyle,
+                    initialThumbnail: initialThumb,
+                    scale: backingScale
+                )
+                documentView.addSubview(cell)
+                cells.append(cell)
+            }
+
+            if showFallbackImmediately {
+                cell.showFallbackIcon()
+            }
+
+            wireCallbacks(for: cell, index: index)
+        }
+
         applySelection(animated: false)
         needsLayout = true
+    }
+
+    private func wireCallbacks(for cell: WindowItemView, index: Int) {
+        cell.onActivate = { [weak self] in self?.onActivate?(index) }
+        cell.canActivateHover = { [weak self] in
+            self?.allowMouseHover() ?? true
+        }
+        cell.onHover = { [weak self] _ in
+            guard let self,
+                  FeaturePreferences.hoverSelectEnabled,
+                  self.allowMouseHover(),
+                  self.selectedIndex != index
+            else { return }
+            if let onHover = self.onHover {
+                onHover(index)
+            } else {
+                self.setSelection(index, animated: false)
+            }
+        }
+        cell.onClose = { [weak self] in self?.onCloseWindow?(index) }
+        cell.onSnapLeft = { [weak self] in self?.onSnapLeft?(index) }
+        cell.onSnapRight = { [weak self] in self?.onSnapRight?(index) }
+        cell.onSnapPopover = { [weak self] anchor in self?.onSnapPopover?(index, anchor) }
+        cell.onPin = { [weak self] in self?.onPinWindow?(index) }
     }
 
     var thumbnailMetrics: (height: CGFloat, maxWidth: CGFloat, minWidth: CGFloat) {
@@ -452,7 +539,6 @@ final class SwitcherView: NSView {
         let maxGridH = max(120, maxPanelH - chromeH)
         let visibleGridH = min(gridLayout.contentSize.height, maxGridH)
 
-        // Snug natural width around items without unnecessary empty padding
         let gridWidth = max(100, gridLayout.contentSize.width)
         let needsVerticalScroll = gridLayout.contentSize.height > maxGridH + 0.5
         let scrollerReserve: CGFloat = needsVerticalScroll ? 12 : 0
@@ -474,15 +560,12 @@ final class SwitcherView: NSView {
             if oldIndex >= 0 && oldIndex < cells.count {
                 cells[oldIndex].setSelected(false, filteredOut: false)
             }
-            if newIndex >= 0 && newIndex < cells.count {
-                cells[newIndex].setSelected(true, filteredOut: false)
-            }
+            cells[newIndex].setSelected(true, filteredOut: false)
         } else {
             cells[newIndex].setSelected(true, filteredOut: false)
         }
 
         scrollSelectionIntoView(animated: animated)
-        updateChromeLabels()
     }
 
     /// Returns the selected cell's rect in global screen coordinates for anchoring dwell previews.
@@ -491,6 +574,43 @@ final class SwitcherView: NSView {
         let cell = cells[selectedIndex]
         let rectInWindow = cell.convert(cell.bounds, to: nil)
         return window.convertToScreen(rectInWindow)
+    }
+
+    /// Computes true 2D vertical navigation across balanced multi-row grids.
+    /// `direction < 0` moves up one row; `direction > 0` moves down one row (wrapping top <-> bottom).
+    func indexMovingVertically(from index: Int, direction: Int) -> Int? {
+        let frames = gridLayout.frames
+        guard index >= 0, index < frames.count, frames.count > 1 else { return nil }
+        let cur = frames[index]
+
+        // Group cells by row center-Y (within 4pt tolerance).
+        let candidates: [(idx: Int, dy: CGFloat, dx: CGFloat)] = frames.enumerated().compactMap { i, f in
+            guard i != index else { return nil }
+            let dy = f.midY - cur.midY
+            if direction < 0, dy < -4 {
+                return (i, -dy, abs(f.midX - cur.midX))
+            }
+            if direction > 0, dy > 4 {
+                return (i, dy, abs(f.midX - cur.midX))
+            }
+            return nil
+        }
+
+        if let minRowDY = candidates.map(\.dy).min() {
+            let sameRow = candidates.filter { abs($0.dy - minRowDY) < 6 }
+            return sameRow.min(by: { $0.dx < $1.dx })?.idx
+        }
+
+        // Single row or already at top/bottom edge: wrap vertically to opposite edge row if multi-row.
+        let allRowYs = frames.map(\.midY)
+        guard let topY = allRowYs.min(), let bottomY = allRowYs.max(), bottomY - topY > 6 else {
+            return nil
+        }
+        let targetY = direction < 0 ? bottomY : topY
+        return frames.enumerated()
+            .filter { abs($0.element.midY - targetY) < 6 }
+            .min(by: { abs($0.element.midX - cur.midX) < abs($1.element.midX - cur.midX) })?
+            .offset
     }
 
     private func applySelection(animated: Bool) {
@@ -538,10 +658,7 @@ final class SwitcherView: NSView {
 
     // MARK: - Chrome Labels
 
-    private func updateChromeLabels() {
-        selectedTitleLabel.stringValue = ""
-        selectedTitleLabel.isHidden = true
-
+    private func updateNoticeLabel() {
         if let noticeText = notices.first(where: { !$0.isEmpty }) {
             noticeLabel.stringValue = noticeText
             noticeLabel.textColor = noticeText.contains("Screen Recording")
@@ -552,14 +669,27 @@ final class SwitcherView: NSView {
             noticeLabel.stringValue = ""
             noticeLabel.isHidden = true
         }
+    }
 
-        if shouldShowFooterHints && bounds.width > 0 {
-            let maxTextW = max(120, bounds.width - horizontalPadding * 2)
-            footerLabel.attributedStringValue = fittedFooterAttributedString(maxWidth: maxTextW)
-            footerLabel.isHidden = footerLabel.attributedStringValue.length == 0
-        } else if !shouldShowFooterHints {
+    private func updateFooterLabel(maxWidthOverride: CGFloat? = nil) {
+        guard shouldShowFooterHints else {
             footerLabel.isHidden = true
+            return
         }
+        let maxTextW = maxWidthOverride ?? max(120, bounds.width - horizontalPadding * 2)
+        guard maxTextW > 0, (maxWidthOverride != nil || bounds.width > 0) else { return }
+
+        let key = FooterCacheKey(
+            hints: hints,
+            maxWidth: Int(maxTextW.rounded()),
+            isDark: Theme.isDark(effectiveAppearance)
+        )
+        if footerCacheKey != key || cachedFooterString == nil {
+            cachedFooterString = fittedFooterAttributedString(maxWidth: maxTextW)
+            footerCacheKey = key
+            footerLabel.attributedStringValue = cachedFooterString ?? NSAttributedString()
+        }
+        footerLabel.isHidden = footerLabel.attributedStringValue.length == 0
     }
 
     private func fittedFooterAttributedString(maxWidth: CGFloat) -> NSAttributedString {
@@ -659,6 +789,25 @@ final class SwitcherView: NSView {
 
     // MARK: - Thumbnails
 
+    func applyThumbnail(_ cgImage: CGImage?, at index: Int, windowID: CGWindowID, scale: CGFloat) {
+        if index >= 0, index < cells.count, cells[index].info.id == windowID {
+            let cell = cells[index]
+            if let cgImage {
+                cell.setThumbnail(cgImage, scale: scale)
+            } else {
+                cell.showFallbackIcon()
+            }
+            return
+        }
+        for cell in cells where cell.info.id == windowID {
+            if let cgImage {
+                cell.setThumbnail(cgImage, scale: scale)
+            } else {
+                cell.showFallbackIcon()
+            }
+        }
+    }
+
     func applyThumbnail(_ image: NSImage?, at index: Int, windowID: CGWindowID) {
         if index >= 0, index < cells.count, cells[index].info.id == windowID {
             let cell = cells[index]
@@ -689,7 +838,6 @@ final class SwitcherView: NSView {
         guard bounds.width > 0, bounds.height > 0 else { return }
 
         surfaceView.frame = bounds
-        surfaceView.layoutSubtreeIfNeeded()
 
         let padX = horizontalPadding
         let contentW = max(1, bounds.width - padX * 2)
@@ -699,9 +847,7 @@ final class SwitcherView: NSView {
 
         if shouldShowFooterHints {
             footerLabel.frame = NSRect(x: padX, y: curBottomY, width: contentW, height: 16)
-            let maxTextW = max(120, contentW)
-            footerLabel.attributedStringValue = fittedFooterAttributedString(maxWidth: maxTextW)
-            footerLabel.isHidden = footerLabel.attributedStringValue.length == 0
+            updateFooterLabel(maxWidthOverride: max(120, contentW))
             curBottomY += 20
         } else {
             footerLabel.isHidden = true
@@ -715,8 +861,6 @@ final class SwitcherView: NSView {
         } else {
             noticeLabel.isHidden = true
         }
-
-        selectedTitleLabel.isHidden = true
 
         let scrollTop = bounds.height - topPadding
         let availScrollH = max(40, scrollTop - curBottomY)

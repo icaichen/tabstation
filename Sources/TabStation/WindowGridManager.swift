@@ -46,10 +46,17 @@ enum WindowGridManager {
     private static var lastSnapTime: TimeInterval = 0
     private static var originalFrames: [CGWindowID: CGRect] = [:]
 
+    /// Serial background queue for Accessibility window-move/resize IPC so the main thread
+    /// and CGEventTap never stall on slow Electron/IDE targets while preserving snap ordering.
+    private static let axQueue = DispatchQueue(label: "com.tabstation.WindowGridManager.ax", qos: .userInteractive)
+
     // MARK: - Snapping API
 
     @discardableResult
     static func snap(window: WindowInfo, to zone: SnapZone, targetScreen: NSScreen? = nil) -> String {
+        guard Permissions.accessibilityGranted else {
+            return L10n.t("Accessibility access denied", "缺少辅助功能权限")
+        }
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return L10n.t("No screens detected", "未检测到显示器") }
 
@@ -58,13 +65,13 @@ enum WindowGridManager {
             originalFrames[window.id] = window.bounds
         }
 
-        // Determine target screen: either provided or the screen where the window currently resides
+        // Determine target screen and compute Quartz coordinates on the main thread
         let screen = targetScreen ?? screenContaining(window: window)
         let quartzVis = quartzVisibleFrame(for: screen)
         let targetRect = calculateTargetRect(for: zone, in: quartzVis)
 
-        guard applyRect(targetRect, to: window) else {
-            return L10n.t("Accessibility access denied", "缺少辅助功能权限")
+        axQueue.async {
+            _ = applyRect(targetRect, to: window)
         }
 
         lastSnapWindowID = window.id
@@ -135,13 +142,14 @@ enum WindowGridManager {
             return snap(window: window, to: .bottomHalf, targetScreen: targetScreen)
         }
 
-        if let orig = originalFrames[window.id] {
-            if applyRect(orig, to: window) {
-                lastSnapWindowID = window.id
-                lastSnapZone = nil
-                lastSnapTime = now
-                return L10n.t("Restored Original Frame", "已恢复窗口原始尺寸")
+        if let orig = originalFrames[window.id], Permissions.accessibilityGranted {
+            axQueue.async {
+                _ = applyRect(orig, to: window)
             }
+            lastSnapWindowID = window.id
+            lastSnapZone = nil
+            lastSnapTime = now
+            return L10n.t("Restored Original Frame", "已恢复窗口原始尺寸")
         }
         return snap(window: window, to: .center, targetScreen: targetScreen)
     }

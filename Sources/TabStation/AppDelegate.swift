@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installHotKeys()
         setupPreferencesHandlers()
         handlePermissions()
+        BrowserTabPreviewRecorder.shared.start()
         UpdateManager.shared.schedulePeriodicChecks()
     }
 
@@ -51,9 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         interceptor.onKey = { [weak self] key in
             guard let self else { return }
             self.controller.handle(key)
-            // Keep the event tap's synchronous view of "is the switcher up" in
-            // sync with reality, so it knows whether to swallow ⌥/esc.
+            // Keep the event tap's synchronous view of switcher & quick-locate state in sync.
             self.interceptor.isSwitcherVisible = self.controller.isVisible
+            self.interceptor.isQuickLocating = self.controller.isQuickLocating
         }
 
         // Connect switcher open/close callbacks for hold-modifier tracking
@@ -273,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleShowMinimized() {
         let current = UserDefaults.standard.bool(forKey: "TabStation.showMinimized")
         UserDefaults.standard.set(!current, forKey: "TabStation.showMinimized")
+        WindowListCache.shared.invalidateAndPrewarm()
     }
 
     @objc private func toggleIncludeBrowserTabs() {

@@ -5,9 +5,28 @@ import AppKit
 /// A tactile macOS-style micro-action button with smooth rounded hover highlight.
 final class ActionPillButton: NSButton {
 
+    private static var symbolCache: [String: NSImage] = [:]
+
+    private static func cachedSymbol(_ name: String, pointSize: CGFloat, description: String) -> NSImage? {
+        let key = "\(name)-\(pointSize)"
+        if let existing = symbolCache[key] {
+            return existing
+        }
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: description)?.withSymbolConfiguration(config)
+        if let img {
+            symbolCache[key] = img
+        }
+        return img
+    }
+
     var isDestructive = false
     private var isHovered = false {
-        didSet { updateVisuals() }
+        didSet {
+            if oldValue != isHovered {
+                updateVisuals()
+            }
+        }
     }
     private var tracking: NSTrackingArea?
 
@@ -24,8 +43,7 @@ final class ActionPillButton: NSButton {
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
 
-        let config = NSImage.SymbolConfiguration(pointSize: isDestructive ? 9.5 : 10.5, weight: .semibold)
-        image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)?.withSymbolConfiguration(config)
+        image = Self.cachedSymbol(symbol, pointSize: isDestructive ? 9.5 : 10.5, description: tip)
         updateVisuals()
     }
 
@@ -54,6 +72,10 @@ final class ActionPillButton: NSButton {
     }
 
     override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    func resetHover() {
         isHovered = false
     }
 
@@ -103,18 +125,74 @@ final class PillDivider: NSView {
     }
 }
 
+/// Renders and caches deterministic colored rounded-squircle monogram badges for browser tab
+/// domains so unvisited background tabs are visually distinct at a glance.
+final class DomainBadgeCache {
+    static let shared = DomainBadgeCache()
+
+    private var cache: [String: NSImage] = [:]
+    private let palette: [NSColor] = [
+        NSColor(srgbRed: 0.22, green: 0.52, blue: 0.96, alpha: 1),
+        NSColor(srgbRed: 0.55, green: 0.36, blue: 0.92, alpha: 1),
+        NSColor(srgbRed: 0.89, green: 0.34, blue: 0.45, alpha: 1),
+        NSColor(srgbRed: 0.93, green: 0.50, blue: 0.20, alpha: 1),
+        NSColor(srgbRed: 0.17, green: 0.68, blue: 0.48, alpha: 1),
+        NSColor(srgbRed: 0.13, green: 0.65, blue: 0.78, alpha: 1),
+        NSColor(srgbRed: 0.80, green: 0.36, blue: 0.76, alpha: 1),
+        NSColor(srgbRed: 0.33, green: 0.46, blue: 0.74, alpha: 1),
+    ]
+
+    func image(forDomain domain: String) -> NSImage? {
+        let key = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return nil }
+        if let cached = cache[key] { return cached }
+
+        let letter = String(key.first(where: { $0.isLetter || $0.isNumber }) ?? "W").uppercased()
+        var hash: UInt64 = 5381
+        for byte in key.utf8 {
+            hash = ((hash << 5) &+ hash) &+ UInt64(byte)
+        }
+        let color = palette[Int(hash % UInt64(palette.count))]
+
+        let size = NSSize(width: 48, height: 48)
+        let img = NSImage(size: size, flipped: false) { rect in
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 11, yRadius: 11)
+            color.setFill()
+            path.fill()
+
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 22, weight: .bold),
+                .foregroundColor: NSColor.white
+            ]
+            let str = NSAttributedString(string: letter, attributes: attrs)
+            let strSize = str.size()
+            let pt = NSPoint(
+                x: ((rect.width - strSize.width) / 2).rounded(),
+                y: ((rect.height - strSize.height) / 2).rounded()
+            )
+            str.draw(at: pt)
+            return true
+        }
+        if cache.count > 120 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = img
+        return img
+    }
+}
+
 // MARK: - Action Pill Bar
 
 /// Lightweight GPU-friendly translucent capsule holding window tiling and close actions.
 final class ActionPillBar: NSView {
 
     private let surface = NSView()
-    let leftSplitButton = ActionPillButton(symbol: "rectangle.lefthalf.filled", tip: "Snap Left (←)")
-    let rightSplitButton = ActionPillButton(symbol: "rectangle.righthalf.filled", tip: "Snap Right (→)")
+    let leftSplitButton = ActionPillButton(symbol: "rectangle.lefthalf.filled", tip: L10n.t("Snap Left (←)", "左半屏 (←)"))
+    let rightSplitButton = ActionPillButton(symbol: "rectangle.righthalf.filled", tip: L10n.t("Snap Right (→)", "右半屏 (→)"))
     private let divider1 = PillDivider()
-    let snapPopoverButton = ActionPillButton(symbol: "square.grid.2x2", tip: "Screen Grid (All Layouts)")
+    let snapPopoverButton = ActionPillButton(symbol: "square.grid.2x2", tip: L10n.t("Screen Grid (All Layouts)", "全部贴靠布局"))
     private let divider2 = PillDivider()
-    let closeButton = ActionPillButton(symbol: "xmark", tip: "Close Window (W)", isDestructive: true)
+    let closeButton = ActionPillButton(symbol: "xmark", tip: L10n.t("Close Window / Tab (W)", "关闭窗口 / 标签页 (W)"), isDestructive: true)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -142,6 +220,13 @@ final class ActionPillBar: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateSurfaceColors()
+    }
+
+    func resetButtonHoverStates() {
+        leftSplitButton.resetHover()
+        rightSplitButton.resetHover()
+        snapPopoverButton.resetHover()
+        closeButton.resetHover()
     }
 
     private func updateSurfaceColors() {
@@ -192,11 +277,15 @@ final class ActionPillBar: NSView {
 // MARK: - Window Item View
 
 /// One window in the switcher: crisp macOS squircle icon tile or AltTab-style
-/// unified card with top icon+title header and continuous rounded preview.
+/// unified card with top icon+title header and GPU-backed rounded preview.
+/// Designed for pooling/reuse across opens with lazy creation of hover/badge subviews.
 final class WindowItemView: NSView {
 
-    let info: WindowInfo
-    let style: DisplayStyle
+    private static let globeBadgeImage = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser tab")
+    private static let minimizedBadgeImage = NSImage(systemSymbolName: "minus.circle.fill", accessibilityDescription: "Minimized window")
+
+    private(set) var info: WindowInfo
+    private(set) var style: DisplayStyle
     var captionText: String {
         didSet {
             titleLabel.stringValue = captionText
@@ -205,18 +294,25 @@ final class WindowItemView: NSView {
     }
 
     private let imageContainer = NSView()
+    /// GPU-backed layer surface for direct `CGImage` thumbnails (zero NSImage allocation / layout churn).
+    private let thumbnailHost = NSView()
+    /// Used for `.iconsOnly` and fallback app icons.
     private let imageView = NSImageView()
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
-    private let tabTitleOverlayLabel = NSTextField(wrappingLabelWithString: "")
-    private let tabDomainOverlayLabel = NSTextField(labelWithString: "")
-    private let pillBar = ActionPillBar()
-    private let statusBadge = NSImageView()
-    private let appIcon: NSImage?
 
+    // Lazily allocated only when needed (avoids ~200+ wasted subviews on open).
+    private var tabTitleOverlayLabel: NSTextField?
+    private var tabDomainOverlayLabel: NSTextField?
+    private var pillBar: ActionPillBar?
+    private var statusBadge: NSImageView?
+
+    private var appIcon: NSImage?
     private var isShowingFallbackIcon = false
     private(set) var isSelected = false
     private var isFilteredOut = false
+    private var lastTitleFontSize: CGFloat = 0
+    private var lastTitleSelected: Bool?
 
     var onActivate: (() -> Void)?
     var onHover: ((WindowItemView) -> Void)?
@@ -231,17 +327,22 @@ final class WindowItemView: NSView {
 
     // MARK: - Init
 
-    init(info: WindowInfo, caption: String, appIcon: NSImage?, style: DisplayStyle = .current) {
+    init(
+        info: WindowInfo,
+        caption: String,
+        appIcon: NSImage?,
+        style: DisplayStyle = .current,
+        initialThumbnail: CGImage? = nil,
+        scale: CGFloat = 2.0
+    ) {
         self.info = info
         self.captionText = caption
         self.appIcon = appIcon
         self.style = style
         super.init(frame: .zero)
 
-        toolTip = caption
         wantsLayer = true
         layer?.masksToBounds = false
-        layer?.cornerRadius = style == .iconsOnly ? Theme.iconTileCornerRadius : Theme.cardCornerRadius
         layer?.cornerCurve = .continuous
 
         imageContainer.wantsLayer = true
@@ -249,97 +350,240 @@ final class WindowItemView: NSView {
         imageContainer.layer?.cornerCurve = .continuous
         addSubview(imageContainer)
 
+        thumbnailHost.wantsLayer = true
+        thumbnailHost.layer?.contentsGravity = .resizeAspect
+        thumbnailHost.layer?.magnificationFilter = .trilinear
+        thumbnailHost.layer?.minificationFilter = .trilinear
+        thumbnailHost.isHidden = true
+        imageContainer.addSubview(thumbnailHost)
+
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.imageAlignment = .alignCenter
         imageContainer.addSubview(imageView)
 
-        if style == .iconsOnly {
-            imageContainer.layer?.cornerRadius = Theme.iconTileCornerRadius
-            imageView.image = appIcon
-            titleLabel.isHidden = true
-            iconView.isHidden = true
-        } else {
-            imageContainer.layer?.cornerRadius = Theme.cellCornerRadius
-            configureHeaderOrBadge(caption: caption)
-        }
-
-        // Hover Action Pill Bar (kept hidden unless pointer enters tile)
-        pillBar.alphaValue = 0.0
-        pillBar.isHidden = true
-        pillBar.leftSplitButton.target = self
-        pillBar.leftSplitButton.action = #selector(snapLeftClicked)
-        pillBar.rightSplitButton.target = self
-        pillBar.rightSplitButton.action = #selector(snapRightClicked)
-        pillBar.snapPopoverButton.target = self
-        pillBar.snapPopoverButton.action = #selector(snapPopoverClicked)
-        pillBar.closeButton.target = self
-        pillBar.closeButton.action = #selector(closeClicked)
-        addSubview(pillBar)
-
-        if let tab = info.browserTab {
-            statusBadge.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser tab")
-            statusBadge.imageScaling = .scaleProportionallyUpOrDown
-            statusBadge.contentTintColor = NSColor.systemTeal.withAlphaComponent(0.92)
-            imageContainer.addSubview(statusBadge)
-
-            if style != .iconsOnly {
-                tabTitleOverlayLabel.stringValue = info.title
-                tabTitleOverlayLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
-                tabTitleOverlayLabel.textColor = .labelColor
-                tabTitleOverlayLabel.alignment = .center
-                tabTitleOverlayLabel.maximumNumberOfLines = 2
-                tabTitleOverlayLabel.lineBreakMode = .byTruncatingTail
-                tabTitleOverlayLabel.isHidden = (style == .full)
-                imageContainer.addSubview(tabTitleOverlayLabel)
-
-                tabDomainOverlayLabel.stringValue = tab.domain
-                tabDomainOverlayLabel.font = .systemFont(ofSize: 10, weight: .regular)
-                tabDomainOverlayLabel.textColor = .secondaryLabelColor
-                tabDomainOverlayLabel.alignment = .center
-                tabDomainOverlayLabel.maximumNumberOfLines = 1
-                tabDomainOverlayLabel.lineBreakMode = .byTruncatingMiddle
-                tabDomainOverlayLabel.cell?.usesSingleLineMode = true
-                tabDomainOverlayLabel.isHidden = tab.domain.isEmpty
-                imageContainer.addSubview(tabDomainOverlayLabel)
-            }
-        } else if info.isMinimized {
-            statusBadge.image = NSImage(systemSymbolName: "minus.circle.fill", accessibilityDescription: "Minimized window")
-            statusBadge.imageScaling = .scaleProportionallyUpOrDown
-            statusBadge.contentTintColor = NSColor.systemYellow.withAlphaComponent(0.92)
-            imageContainer.addSubview(statusBadge)
-        }
-
-        applyPalette()
-    }
-
-    private func configureHeaderOrBadge(caption: String) {
-        iconView.image = appIcon
         iconView.imageScaling = .scaleProportionallyUpOrDown
 
-        if style == .full {
-            addSubview(iconView)
-            titleLabel.stringValue = caption
-            titleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-            titleLabel.textColor = Theme.captionText
-            titleLabel.lineBreakMode = .byTruncatingTail
-            titleLabel.maximumNumberOfLines = 1
-            titleLabel.cell?.usesSingleLineMode = true
-            titleLabel.alignment = .left
-            titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            addSubview(titleLabel)
-        } else {
-            // Subtle floating app icon over corner of thumbnail without harsh sticker frame
-            imageContainer.addSubview(iconView)
-            titleLabel.isHidden = true
-        }
+        titleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        titleLabel.textColor = Theme.captionText
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.cell?.usesSingleLineMode = true
+        titleLabel.alignment = .left
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        reconfigure(
+            info: info,
+            caption: caption,
+            appIcon: appIcon,
+            style: style,
+            initialThumbnail: initialThumbnail,
+            scale: scale
+        )
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    /// Reuses this cell for a new item without tearing down its NSView/CALayer hierarchy.
+    func reconfigure(
+        info: WindowInfo,
+        caption: String,
+        appIcon: NSImage?,
+        style: DisplayStyle,
+        initialThumbnail: CGImage? = nil,
+        scale: CGFloat = 2.0
+    ) {
+        self.info = info
+        self.style = style
+        self.appIcon = appIcon
+        self.captionText = caption
+        self.isSelected = false
+        self.isFilteredOut = false
+        self.isShowingFallbackIcon = false
+
+        toolTip = caption
+        layer?.cornerRadius = style == .iconsOnly ? Theme.iconTileCornerRadius : Theme.cardCornerRadius
+        imageContainer.layer?.cornerRadius = style == .iconsOnly ? Theme.iconTileCornerRadius : Theme.cellCornerRadius
+
+        if let pillBar {
+            pillBar.alphaValue = 0.0
+            pillBar.isHidden = true
+            pillBar.resetButtonHoverStates()
+        }
+
+        if style == .iconsOnly {
+            thumbnailHost.isHidden = true
+            thumbnailHost.layer?.contents = nil
+            imageView.isHidden = false
+            imageView.image = appIcon
+            titleLabel.isHidden = true
+            iconView.isHidden = true
+        } else {
+            configureHeaderOrBadge(caption: caption)
+            if let initialThumbnail {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                thumbnailHost.layer?.contents = initialThumbnail
+                thumbnailHost.layer?.contentsScale = scale
+                CATransaction.commit()
+                thumbnailHost.isHidden = false
+                imageView.isHidden = true
+                imageView.image = nil
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                thumbnailHost.layer?.contents = nil
+                CATransaction.commit()
+                thumbnailHost.isHidden = true
+                imageView.isHidden = true
+                imageView.image = nil
+            }
+        }
+
+        configureBadgesAndOverlays()
+        applyPalette()
+        needsLayout = true
+    }
+
+    /// Clears heavy image references when returning a cell to the reuse pool.
+    func prepareForPool() {
+        onActivate = nil
+        onHover = nil
+        canActivateHover = nil
+        onClose = nil
+        onSnapLeft = nil
+        onSnapRight = nil
+        onSnapPopover = nil
+        onPin = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        thumbnailHost.layer?.contents = nil
+        CATransaction.commit()
+        imageView.image = nil
+        pillBar?.alphaValue = 0
+        pillBar?.isHidden = true
+        pillBar?.resetButtonHoverStates()
+    }
+
+    private func configureHeaderOrBadge(caption: String) {
+        iconView.image = appIcon
+        if style == .full {
+            if iconView.superview !== self {
+                iconView.removeFromSuperview()
+                addSubview(iconView)
+            }
+            if titleLabel.superview !== self {
+                addSubview(titleLabel)
+            }
+            iconView.isHidden = false
+            titleLabel.isHidden = false
+            titleLabel.stringValue = caption
+        } else {
+            if iconView.superview !== imageContainer {
+                iconView.removeFromSuperview()
+                imageContainer.addSubview(iconView)
+            }
+            iconView.isHidden = false
+            titleLabel.isHidden = true
+        }
+    }
+
+    private func configureBadgesAndOverlays() {
+        if let tab = info.browserTab {
+            let badge = ensureStatusBadge()
+            badge.image = Self.globeBadgeImage
+            badge.contentTintColor = NSColor.systemTeal.withAlphaComponent(0.92)
+            badge.isHidden = false
+
+            if isShowingFallbackIcon && style != .iconsOnly {
+                let titleOverlay = ensureTabTitleOverlay()
+                titleOverlay.stringValue = info.title
+                titleOverlay.isHidden = (style == .full)
+
+                let domainOverlay = ensureTabDomainOverlay()
+                domainOverlay.stringValue = tab.domain
+                domainOverlay.isHidden = tab.domain.isEmpty
+            } else {
+                tabTitleOverlayLabel?.isHidden = true
+                tabDomainOverlayLabel?.isHidden = true
+            }
+        } else if info.isMinimized {
+            let badge = ensureStatusBadge()
+            badge.image = Self.minimizedBadgeImage
+            badge.contentTintColor = NSColor.systemYellow.withAlphaComponent(0.92)
+            badge.isHidden = false
+            tabTitleOverlayLabel?.isHidden = true
+            tabDomainOverlayLabel?.isHidden = true
+        } else {
+            statusBadge?.isHidden = true
+            tabTitleOverlayLabel?.isHidden = true
+            tabDomainOverlayLabel?.isHidden = true
+        }
+    }
+
+    private func ensureStatusBadge() -> NSImageView {
+        if let statusBadge { return statusBadge }
+        let badge = NSImageView()
+        badge.imageScaling = .scaleProportionallyUpOrDown
+        imageContainer.addSubview(badge)
+        statusBadge = badge
+        return badge
+    }
+
+    private func ensureTabTitleOverlay() -> NSTextField {
+        if let existing = tabTitleOverlayLabel { return existing }
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        label.textColor = .labelColor
+        label.alignment = .center
+        label.maximumNumberOfLines = 2
+        label.lineBreakMode = .byTruncatingTail
+        imageContainer.addSubview(label)
+        tabTitleOverlayLabel = label
+        return label
+    }
+
+    private func ensureTabDomainOverlay() -> NSTextField {
+        if let existing = tabDomainOverlayLabel { return existing }
+        let label = NSTextField(labelWithString: "")
+        label.font = .systemFont(ofSize: 10, weight: .regular)
+        label.textColor = .secondaryLabelColor
+        label.alignment = .center
+        label.maximumNumberOfLines = 1
+        label.lineBreakMode = .byTruncatingMiddle
+        label.cell?.usesSingleLineMode = true
+        imageContainer.addSubview(label)
+        tabDomainOverlayLabel = label
+        return label
+    }
+
+    private func ensurePillBar() -> ActionPillBar {
+        if let pillBar { return pillBar }
+        let bar = ActionPillBar()
+        bar.alphaValue = 0.0
+        bar.isHidden = true
+        bar.leftSplitButton.target = self
+        bar.leftSplitButton.action = #selector(snapLeftClicked)
+        bar.rightSplitButton.target = self
+        bar.rightSplitButton.action = #selector(snapRightClicked)
+        bar.snapPopoverButton.target = self
+        bar.snapPopoverButton.action = #selector(snapPopoverClicked)
+        bar.closeButton.target = self
+        bar.closeButton.action = #selector(closeClicked)
+        addSubview(bar)
+        pillBar = bar
+        layoutPillBar()
+        return bar
+    }
+
+    private var lastAppliedAppearanceName: NSAppearance.Name?
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        applyPalette()
+        let name = effectiveAppearance.name
+        if lastAppliedAppearanceName != name {
+            applyPalette()
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -349,27 +593,84 @@ final class WindowItemView: NSView {
 
     // MARK: - Content
 
+    /// Fast GPU-backed thumbnail assignment: avoids NSImage wrapping, applyPalette(), and layout thrash.
+    func setThumbnail(_ cgImage: CGImage, scale: CGFloat) {
+        guard style != .iconsOnly else {
+            imageView.image = appIcon
+            return
+        }
+        let wasFallback = isShowingFallbackIcon
+        isShowingFallbackIcon = false
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        thumbnailHost.layer?.contents = cgImage
+        thumbnailHost.layer?.contentsScale = scale
+        CATransaction.commit()
+
+        thumbnailHost.isHidden = false
+        imageView.isHidden = true
+        if wasFallback {
+            imageView.image = nil
+            tabTitleOverlayLabel?.isHidden = true
+            tabDomainOverlayLabel?.isHidden = true
+            applyPalette()
+            needsLayout = true
+        }
+    }
+
     func setThumbnail(_ image: NSImage?) {
         guard style != .iconsOnly else {
             imageView.image = appIcon
             return
         }
-        isShowingFallbackIcon = false
-        imageView.image = image
-        applyPalette()
-        needsLayout = true
+        if let cg = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            setThumbnail(cg, scale: window?.backingScaleFactor ?? 2.0)
+            return
+        }
+        showFallbackIcon()
     }
 
     func showFallbackIcon() {
+        guard style != .iconsOnly else {
+            imageView.image = appIcon
+            return
+        }
+        let changed = !isShowingFallbackIcon || imageView.isHidden
         isShowingFallbackIcon = true
-        imageView.image = appIcon
-        applyPalette()
-        needsLayout = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        thumbnailHost.layer?.contents = nil
+        CATransaction.commit()
+        thumbnailHost.isHidden = true
+        imageView.isHidden = false
+        if let tab = info.browserTab, !tab.domain.isEmpty,
+           let badge = DomainBadgeCache.shared.image(forDomain: tab.domain) {
+            imageView.image = badge
+        } else {
+            imageView.image = appIcon
+        }
+        if let tab = info.browserTab, style != .iconsOnly {
+            let titleOverlay = ensureTabTitleOverlay()
+            titleOverlay.stringValue = info.title
+            titleOverlay.isHidden = (style == .full)
+
+            let domainOverlay = ensureTabDomainOverlay()
+            domainOverlay.stringValue = tab.domain
+            domainOverlay.isHidden = tab.domain.isEmpty
+        }
+        if changed {
+            applyPalette()
+            needsLayout = true
+        }
     }
 
     // MARK: - Selection state
 
     func setSelected(_ selected: Bool, filteredOut: Bool) {
+        if isSelected == selected && isFilteredOut == filteredOut {
+            return
+        }
         isSelected = selected
         isFilteredOut = filteredOut
         applyPalette()
@@ -377,6 +678,7 @@ final class WindowItemView: NSView {
 
     func applyPalette() {
         let appearance = effectiveAppearance
+        lastAppliedAppearanceName = appearance.name
         let thumb = imageContainer.layer
 
         CATransaction.begin()
@@ -393,7 +695,6 @@ final class WindowItemView: NSView {
                 thumb?.borderWidth = 0
                 thumb?.borderColor = nil
             }
-            // Full 100% vivid icons (no dimming of unselected macOS icons)
             alphaValue = isFilteredOut ? Theme.filteredOutItemAlpha : 1.0
             CATransaction.commit()
             return
@@ -422,8 +723,12 @@ final class WindowItemView: NSView {
         CATransaction.commit()
 
         if style == .full {
-            let fontSize = max(10.0, min(11.5, bounds.height * 0.082))
-            titleLabel.font = .systemFont(ofSize: fontSize, weight: isSelected ? .semibold : .medium)
+            let fontSize = (max(10.0, min(11.5, bounds.height * 0.082)) * 2).rounded() / 2
+            if lastTitleFontSize != fontSize || lastTitleSelected != isSelected {
+                lastTitleFontSize = fontSize
+                lastTitleSelected = isSelected
+                titleLabel.font = .systemFont(ofSize: fontSize, weight: isSelected ? .semibold : .medium)
+            }
             titleLabel.textColor = isSelected ? Theme.selectedCaptionText : Theme.captionText
         }
     }
@@ -436,6 +741,27 @@ final class WindowItemView: NSView {
             return 22
         case .thumbnailsOnly, .iconsOnly:
             return 0
+        }
+    }
+
+    private func layoutPillBar() {
+        guard let pillBar else { return }
+        if style == .iconsOnly {
+            let pillW = min(74, max(54, bounds.width - 8))
+            let pillH: CGFloat = 20
+            pillBar.frame = NSRect(
+                x: ((bounds.width - pillW) / 2).rounded(),
+                y: 4,
+                width: pillW,
+                height: pillH
+            )
+        } else {
+            let innerW = max(0, bounds.width - 12)
+            let pillW = min(90, max(62, innerW - 8))
+            let pillH: CGFloat = bounds.width < 110 ? 20 : 23
+            let pillX = imageContainer.frame.maxX - pillW - 5
+            let pillY = imageContainer.frame.maxY - pillH - 5
+            pillBar.frame = NSRect(x: pillX, y: pillY, width: pillW, height: pillH)
         }
     }
 
@@ -453,17 +779,9 @@ final class WindowItemView: NSView {
             )
             titleLabel.isHidden = true
             iconView.isHidden = true
+            layoutPillBar()
 
-            let pillW = min(74, max(54, bounds.width - 8))
-            let pillH: CGFloat = 20
-            pillBar.frame = NSRect(
-                x: ((bounds.width - pillW) / 2).rounded(),
-                y: 4,
-                width: pillW,
-                height: pillH
-            )
-
-            if info.isMinimized || info.browserTab != nil {
+            if let statusBadge, !statusBadge.isHidden {
                 statusBadge.frame = NSRect(
                     x: 6,
                     y: max(0, bounds.height - 16),
@@ -479,7 +797,6 @@ final class WindowItemView: NSView {
         let innerW = max(0, bounds.width - inset * 2)
 
         if style == .full {
-            // Top compact [Icon] Title bar cleanly above the screenshot
             let headerY = bounds.height - cHeight - 2
             let iconDim: CGFloat = 15
             iconView.isHidden = false
@@ -497,6 +814,11 @@ final class WindowItemView: NSView {
                 width: max(0, bounds.width - inset - labelX),
                 height: labelH
             )
+            let fontSize = (max(10.0, min(11.5, bounds.height * 0.082)) * 2).rounded() / 2
+            if lastTitleFontSize != fontSize {
+                lastTitleFontSize = fontSize
+                titleLabel.font = .systemFont(ofSize: fontSize, weight: isSelected ? .semibold : .medium)
+            }
         } else {
             iconView.isHidden = false
         }
@@ -508,6 +830,7 @@ final class WindowItemView: NSView {
             width: innerW,
             height: thumbH
         )
+        thumbnailHost.frame = imageContainer.bounds
 
         if isShowingFallbackIcon {
             if let tab = info.browserTab, style != .iconsOnly {
@@ -529,13 +852,13 @@ final class WindowItemView: NSView {
                     )
                     let domainH: CGFloat = hasDomain ? 14 : 0
                     let domainY: CGFloat = 10
-                    tabDomainOverlayLabel.isHidden = !hasDomain
-                    tabDomainOverlayLabel.frame = NSRect(x: padX, y: domainY, width: textW, height: domainH)
+                    tabDomainOverlayLabel?.isHidden = !hasDomain
+                    tabDomainOverlayLabel?.frame = NSRect(x: padX, y: domainY, width: textW, height: domainH)
 
                     let titleBottom = hasDomain ? (domainY + domainH + 3) : 12
                     let titleMaxH = max(16, imageView.frame.minY - titleBottom - 4)
-                    tabTitleOverlayLabel.isHidden = false
-                    tabTitleOverlayLabel.frame = NSRect(x: padX, y: titleBottom, width: textW, height: min(32, titleMaxH))
+                    tabTitleOverlayLabel?.isHidden = false
+                    tabTitleOverlayLabel?.frame = NSRect(x: padX, y: titleBottom, width: textW, height: min(32, titleMaxH))
                 } else {
                     imageView.frame = NSRect(
                         x: ((boxW - iconDim) / 2).rounded(),
@@ -543,9 +866,9 @@ final class WindowItemView: NSView {
                         width: iconDim,
                         height: iconDim
                     )
-                    tabTitleOverlayLabel.isHidden = true
-                    tabDomainOverlayLabel.isHidden = !hasDomain
-                    tabDomainOverlayLabel.frame = NSRect(
+                    tabTitleOverlayLabel?.isHidden = true
+                    tabDomainOverlayLabel?.isHidden = !hasDomain
+                    tabDomainOverlayLabel?.frame = NSRect(
                         x: padX,
                         y: max(8, imageView.frame.minY - 18),
                         width: textW,
@@ -563,8 +886,8 @@ final class WindowItemView: NSView {
             }
         } else {
             imageView.frame = imageContainer.bounds
-            tabTitleOverlayLabel.isHidden = true
-            tabDomainOverlayLabel.isHidden = true
+            tabTitleOverlayLabel?.isHidden = true
+            tabDomainOverlayLabel?.isHidden = true
         }
 
         if style == .thumbnailsOnly {
@@ -573,13 +896,9 @@ final class WindowItemView: NSView {
             iconView.frame = NSRect(x: 7, y: 7, width: badgeDim, height: badgeDim)
         }
 
-        let pillW = min(90, max(62, innerW - 8))
-        let pillH: CGFloat = bounds.width < 110 ? 20 : 23
-        let pillX = imageContainer.frame.maxX - pillW - 5
-        let pillY = imageContainer.frame.maxY - pillH - 5
-        pillBar.frame = NSRect(x: pillX, y: pillY, width: pillW, height: pillH)
+        layoutPillBar()
 
-        if info.isMinimized || info.browserTab != nil {
+        if let statusBadge, !statusBadge.isHidden {
             statusBadge.frame = NSRect(
                 x: 6,
                 y: max(6, imageContainer.bounds.height - 19),
@@ -593,7 +912,11 @@ final class WindowItemView: NSView {
 
     @objc private func snapLeftClicked() { onSnapLeft?() }
     @objc private func snapRightClicked() { onSnapRight?() }
-    @objc private func snapPopoverClicked() { onSnapPopover?(pillBar.snapPopoverButton) }
+    @objc private func snapPopoverClicked() {
+        if let btn = pillBar?.snapPopoverButton {
+            onSnapPopover?(btn)
+        }
+    }
     @objc private func pinClicked() { onPin?() }
     @objc private func closeClicked() { onClose?() }
 
@@ -601,7 +924,7 @@ final class WindowItemView: NSView {
         guard frame.contains(point) else { return nil }
         let localPoint = convert(point, from: superview)
 
-        if !pillBar.isHidden && pillBar.alphaValue > 0.05 {
+        if let pillBar, !pillBar.isHidden && pillBar.alphaValue > 0.05 {
             let pInPill = pillBar.convert(localPoint, from: self)
             if pillBar.bounds.contains(pInPill) {
                 if pillBar.leftSplitButton.frame.contains(pInPill) { return pillBar.leftSplitButton }
@@ -633,13 +956,14 @@ final class WindowItemView: NSView {
     override func mouseEntered(with event: NSEvent) {
         guard canActivateHover?() ?? true else { return }
         if FeaturePreferences.hoverActionPillsEnabled {
-            pillBar.isHidden = false
+            let bar = ensurePillBar()
+            bar.isHidden = false
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.08
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                self.pillBar.animator().alphaValue = 1.0
+                bar.animator().alphaValue = 1.0
             }
-        } else {
+        } else if let pillBar {
             pillBar.isHidden = true
             pillBar.alphaValue = 0.0
         }
@@ -648,23 +972,28 @@ final class WindowItemView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        // Fast short-circuit on high-refresh-rate pointer movement once cell is already hovered.
+        let needsPill = FeaturePreferences.hoverActionPillsEnabled && (pillBar?.isHidden ?? true)
+        guard !isSelected || needsPill else { return }
         guard canActivateHover?() ?? true else { return }
-        if FeaturePreferences.hoverActionPillsEnabled && pillBar.isHidden {
-            pillBar.isHidden = false
-            pillBar.alphaValue = 1.0
+        if needsPill {
+            let bar = ensurePillBar()
+            bar.isHidden = false
+            bar.alphaValue = 1.0
         }
         guard !isSelected else { return }
         onHover?(self)
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard let pillBar, !pillBar.isHidden else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.08
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            self.pillBar.animator().alphaValue = 0.0
-        }, completionHandler: { [weak self] in
-            guard let self, self.pillBar.alphaValue <= 0.05 else { return }
-            self.pillBar.isHidden = true
+            pillBar.animator().alphaValue = 0.0
+        }, completionHandler: { [weak pillBar] in
+            guard let pillBar, pillBar.alphaValue <= 0.05 else { return }
+            pillBar.isHidden = true
         })
     }
 }

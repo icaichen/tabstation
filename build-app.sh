@@ -20,7 +20,7 @@ BUNDLE_ID="com.tabstation.TabStation"
 if [[ -f "$ROOT/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 else
-  VERSION="1.0.2"
+  VERSION="1.0.3"
 fi
 APP="$ROOT/dist/$APP_NAME.app"
 ENTITLEMENTS="$ROOT/Resources/AltDeck.entitlements"

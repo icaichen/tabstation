@@ -4,6 +4,38 @@ import ApplicationServices
 /// Handles moving windows across multiple physical or virtual displays.
 enum DisplayDispatcher {
 
+    private static let axQueue = DispatchQueue(label: "com.tabstation.DisplayDispatcher.ax", qos: .userInteractive)
+
+    private struct ScreenGeometry {
+        let quartzFrame: CGRect
+        let quartzVisibleFrame: CGRect
+        let localizedName: String
+    }
+
+    private static func captureScreenGeometries() -> [ScreenGeometry] {
+        let screens = NSScreen.screens
+        let primaryHeight = screens.first?.frame.height ?? 0
+        return screens.map { s in
+            let cf = s.frame
+            let vf = s.visibleFrame
+            return ScreenGeometry(
+                quartzFrame: CGRect(
+                    x: cf.origin.x,
+                    y: primaryHeight - (cf.origin.y + cf.height),
+                    width: cf.width,
+                    height: cf.height
+                ),
+                quartzVisibleFrame: CGRect(
+                    x: vf.origin.x,
+                    y: primaryHeight - (vf.origin.y + vf.height),
+                    width: vf.width,
+                    height: vf.height
+                ),
+                localizedName: s.localizedName
+            )
+        }
+    }
+
     private static func liveBounds(for axWindow: AXUIElement, fallback: CGRect) -> CGRect {
         var posVal: CFTypeRef?
         var sizeVal: CFTypeRef?
@@ -23,15 +55,36 @@ enum DisplayDispatcher {
         return CGRect(origin: pos, size: size)
     }
 
+    /// Moves the specified window to the next screen in rotation asynchronously off the main thread.
+    static func moveToNextDisplayAsync(window: WindowInfo, completion: @escaping @MainActor (String) -> Void) {
+        let geometries = captureScreenGeometries()
+        guard geometries.count > 1 else {
+            Task { @MainActor in
+                completion(L10n.t("Single display detected", "仅检测到单个显示器"))
+            }
+            return
+        }
+
+        axQueue.async {
+            let message = performMoveToNextDisplay(window: window, geometries: geometries)
+            DispatchQueue.main.async {
+                completion(message)
+            }
+        }
+    }
+
     /// Moves the specified window to the next screen in rotation.
     /// Returns a human-readable status message for user feedback.
     @discardableResult
     static func moveToNextDisplay(window: WindowInfo) -> String {
-        let screens = NSScreen.screens
-        guard screens.count > 1 else {
+        let geometries = captureScreenGeometries()
+        guard geometries.count > 1 else {
             return L10n.t("Single display detected", "仅检测到单个显示器")
         }
+        return performMoveToNextDisplay(window: window, geometries: geometries)
+    }
 
+    private static func performMoveToNextDisplay(window: WindowInfo, geometries: [ScreenGeometry]) -> String {
         guard let axWindow = WindowActivator.findAXWindow(in: window) else {
             return L10n.t("Cannot access window via Accessibility", "无法通过辅助功能访问该窗口")
         }
@@ -39,46 +92,19 @@ enum DisplayDispatcher {
         // Always read live bounds from AX so repeated presses of `D` cycle through displays
         // instead of reusing the stale snapshot bounds from when the switcher opened.
         let currentBounds = liveBounds(for: axWindow, fallback: window.bounds)
-
-        // Primary screen height is needed to convert Cocoa (bottom-left) to Quartz (top-left)
-        let primaryHeight = screens.first?.frame.height ?? 0
-
-        // Window center in Quartz coordinates
         let winCenter = CGPoint(x: currentBounds.midX, y: currentBounds.midY)
 
-        // Convert all screen bounds to Quartz coordinates
-        let screenQuartzFrames = screens.map { s -> CGRect in
-            let cf = s.frame
-            return CGRect(
-                x: cf.origin.x,
-                y: primaryHeight - (cf.origin.y + cf.height),
-                width: cf.width,
-                height: cf.height
-            )
-        }
-
-        let screenQuartzVisibleFrames = screens.map { s -> CGRect in
-            let vf = s.visibleFrame
-            return CGRect(
-                x: vf.origin.x,
-                y: primaryHeight - (vf.origin.y + vf.height),
-                width: vf.width,
-                height: vf.height
-            )
-        }
-
-        // Identify which screen the window is currently mostly on
         var currentScreenIndex = 0
-        for (i, qf) in screenQuartzFrames.enumerated() {
-            if qf.contains(winCenter) {
+        for (i, g) in geometries.enumerated() {
+            if g.quartzFrame.contains(winCenter) {
                 currentScreenIndex = i
                 break
             }
         }
 
-        let targetScreenIndex = (currentScreenIndex + 1) % screens.count
-        let currentVis = screenQuartzVisibleFrames[currentScreenIndex]
-        let targetVis = screenQuartzVisibleFrames[targetScreenIndex]
+        let targetScreenIndex = (currentScreenIndex + 1) % geometries.count
+        let currentVis = geometries[currentScreenIndex].quartzVisibleFrame
+        let targetVis = geometries[targetScreenIndex].quartzVisibleFrame
 
         let isMaximized = (currentBounds.width >= currentVis.width - 30) && (currentBounds.height >= currentVis.height - 30)
 
@@ -122,14 +148,27 @@ enum DisplayDispatcher {
 
         AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
 
-        let targetScreen = screens[targetScreenIndex]
-        let displayName = targetScreen.localizedName.isEmpty
+        let targetName = geometries[targetScreenIndex].localizedName
+        let displayName = targetName.isEmpty
             ? L10n.t("Display \(targetScreenIndex + 1)", "显示器 \(targetScreenIndex + 1)")
-            : targetScreen.localizedName
+            : targetName
         return L10n.t(
             "Moved to \(displayName) (\(Int(targetVis.width))×\(Int(targetVis.height)))",
             "已移至 \(displayName) (\(Int(targetVis.width))×\(Int(targetVis.height)))"
         )
+    }
+
+    /// Moves the specified window onto the target screen asynchronously without blocking the main thread.
+    static func moveAsync(window: WindowInfo, to targetScreen: NSScreen) {
+        let currentScreen = WindowGridManager.screenContaining(window: window)
+        guard currentScreen != targetScreen else { return }
+
+        let currentVis = WindowGridManager.quartzVisibleFrame(for: currentScreen)
+        let targetVis = WindowGridManager.quartzVisibleFrame(for: targetScreen)
+
+        axQueue.async {
+            _ = performMove(window: window, currentVis: currentVis, targetVis: targetVis)
+        }
     }
 
     /// Moves the specified window onto the target screen.
@@ -141,7 +180,10 @@ enum DisplayDispatcher {
 
         let currentVis = WindowGridManager.quartzVisibleFrame(for: currentScreen)
         let targetVis = WindowGridManager.quartzVisibleFrame(for: targetScreen)
+        return performMove(window: window, currentVis: currentVis, targetVis: targetVis)
+    }
 
+    private static func performMove(window: WindowInfo, currentVis: CGRect, targetVis: CGRect) -> Bool {
         guard let axWindow = WindowActivator.findAXWindow(in: window) else {
             return false
         }

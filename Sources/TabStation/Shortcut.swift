@@ -16,10 +16,29 @@ enum KeyCode {
     static let delete: UInt16 = 51
     static let escape: UInt16 = 53
     static let returnKey: UInt16 = 36
+    static let quote: UInt16 = 39
     static let leftArrow: UInt16 = 123
     static let rightArrow: UInt16 = 124
     static let downArrow: UInt16 = 125
     static let upArrow: UInt16 = 126
+
+    /// Maps hardware ANSI keyCodes directly to lowercase ASCII characters for `'` Quick Locate.
+    /// Reading keyCode instead of NSEvent.characters guarantees typing works cleanly even while
+    /// holding ⌥ (Option) or ⌘ (Command), where macOS otherwise emits dead keys or special glyphs.
+    static func locateCharacter(for keyCode: UInt16) -> Character? {
+        locateCharMap[keyCode]
+    }
+
+    private static let locateCharMap: [UInt16: Character] = [
+        0: "a", 1: "s", 2: "d", 3: "f", 4: "h", 5: "g",
+        6: "z", 7: "x", 8: "c", 9: "v", 11: "b",
+        12: "q", 13: "w", 14: "e", 15: "r", 16: "y", 17: "t",
+        31: "o", 32: "u", 34: "i", 35: "p", 37: "l", 38: "j", 40: "k",
+        45: "n", 46: "m",
+        18: "1", 19: "2", 20: "3", 21: "4", 23: "5",
+        22: "6", 26: "7", 28: "8", 25: "9", 29: "0",
+        27: "-", 47: ".", 49: " "
+    ]
 
     /// Bare modifier keys can't be a shortcut on their own — pressing and
     /// releasing ⌥ to record it would be indistinguishable from finishing.
@@ -146,16 +165,35 @@ enum WindowScope: String, CaseIterable {
 }
 
 enum ShortcutScopeStore {
+    private static let lock = NSLock()
+    private static var cache: [ShortcutRole: WindowScope] = [:]
+
     static func load(_ role: ShortcutRole) -> WindowScope {
+        lock.lock()
+        if let cached = cache[role] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved: WindowScope
         if let val = UserDefaults.standard.string(forKey: "TabStation.scope.\(role.rawValue)"),
            let scope = WindowScope(rawValue: val) {
-            return scope
+            resolved = scope
+        } else {
+            resolved = role == .sameApp ? .activeApp : .allApps
         }
-        return role == .sameApp ? .activeApp : .allApps
+        lock.lock()
+        cache[role] = resolved
+        lock.unlock()
+        return resolved
     }
 
     static func save(_ scope: WindowScope, for role: ShortcutRole) {
         UserDefaults.standard.set(scope.rawValue, forKey: "TabStation.scope.\(role.rawValue)")
+        lock.lock()
+        cache[role] = scope
+        lock.unlock()
     }
 }
 
@@ -204,19 +242,29 @@ enum ShortcutValidator {
     }
 }
 
-/// Persists the user's choices in UserDefaults.
+/// Persists the user's choices in UserDefaults with an in-memory cache so
+/// hot paths (hint generation, key matching) never invoke JSONDecoder repeatedly.
 enum ShortcutStore {
+    private static let lock = NSLock()
+    private static var cache: [ShortcutRole: Shortcut] = [:]
+
     static func load(_ role: ShortcutRole = .primary) -> Shortcut {
+        lock.lock()
+        if let cached = cache[role] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved: Shortcut
         if let data = UserDefaults.standard.data(forKey: role.storeKey),
            let parts = try? JSONDecoder().decode([UInt64].self, from: data),
            parts.count == 2 {
-            return Shortcut(
+            resolved = Shortcut(
                 modifiers: NSEvent.ModifierFlags(rawValue: UInt(parts[0])),
                 keyCode: UInt16(truncatingIfNeeded: parts[1])
             )
-        }
-        // Migrate the original single-shortcut build.
-        if let legacy = role.legacyKey,
+        } else if let legacy = role.legacyKey,
            let data = UserDefaults.standard.data(forKey: legacy),
            let parts = try? JSONDecoder().decode([UInt64].self, from: data),
            parts.count == 2 {
@@ -225,9 +273,15 @@ enum ShortcutStore {
                 keyCode: UInt16(truncatingIfNeeded: parts[1])
             )
             save(migrated, for: role)
-            return migrated
+            resolved = migrated
+        } else {
+            resolved = role.defaultShortcut
         }
-        return role.defaultShortcut
+
+        lock.lock()
+        cache[role] = resolved
+        lock.unlock()
+        return resolved
     }
 
     /// Backwards-compatible alias for the primary shortcut.
@@ -241,6 +295,9 @@ enum ShortcutStore {
         if let legacy = role.legacyKey {
             UserDefaults.standard.set(data, forKey: legacy)
         }
+        lock.lock()
+        cache[role] = Shortcut(modifiers: shortcut.normalized, keyCode: shortcut.keyCode)
+        lock.unlock()
     }
 
     /// Backwards-compatible alias.
@@ -256,6 +313,9 @@ enum ShortcutStore {
             if let legacy = role.legacyKey {
                 UserDefaults.standard.removeObject(forKey: legacy)
             }
+            lock.lock()
+            cache.removeValue(forKey: role)
+            lock.unlock()
         } else {
             for role in ShortcutRole.allCases {
                 UserDefaults.standard.removeObject(forKey: role.storeKey)
@@ -263,6 +323,9 @@ enum ShortcutStore {
                     UserDefaults.standard.removeObject(forKey: legacy)
                 }
             }
+            lock.lock()
+            cache.removeAll()
+            lock.unlock()
         }
     }
 

@@ -69,10 +69,17 @@ final class WindowListCache: @unchecked Sendable {
         ]
         for notif in notifs {
             ws.addObserver(forName: notif, object: nil, queue: nil) { [weak self] note in
+                if notif == NSWorkspace.activeSpaceDidChangeNotification {
+                    SkyLightSpaces.invalidateSpacesCache()
+                }
                 if notif == NSWorkspace.didActivateApplicationNotification,
                    let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                    app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
                     MRUTracker.shared.recordFrontmostAppWindow(pid: app.processIdentifier)
+                }
+                if notif == NSWorkspace.didTerminateApplicationNotification,
+                   let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                    IconCache.shared.purge(pid: app.processIdentifier)
                 }
                 self?.invalidateAndPrewarm()
             }
@@ -81,7 +88,9 @@ final class WindowListCache: @unchecked Sendable {
 
     private func startPeriodicPrewarm() {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 2.0, repeating: 2.0, leeway: .milliseconds(250))
+        // Event-driven NSWorkspace notifications handle app/space switches immediately;
+        // periodic fallback only runs every 8s to keep idle CPU & WindowServer usage minimal.
+        timer.schedule(deadline: .now() + 8.0, repeating: 8.0, leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             self?.refreshInBackground()
         }
@@ -160,27 +169,35 @@ final class WindowListCache: @unchecked Sendable {
         lock.unlock()
 
         let now = ProcessInfo.processInfo.systemUptime
-        let runSlowIPC = (now - lastSlow) >= 2.0
+        let runSlowIPC = (now - lastSlow) >= 4.0
 
-        var minWindows = existingMin
-        if UserDefaults.standard.bool(forKey: "TabStation.showMinimized") && Permissions.accessibilityGranted {
-            if runSlowIPC || minWindows.isEmpty {
-                minWindows = WindowEnumerator.findMinimizedWindowsBackground()
-            }
-        } else {
-            minWindows = []
-        }
+        let includeMinimized = UserDefaults.standard.bool(forKey: "TabStation.showMinimized")
+        // Only query AX window titles when Screen Recording is NOT granted (otherwise
+        // CGWindowListCopyWindowInfo already supplies titles at zero AX cost).
+        let needAXTitles = runSlowIPC && !Permissions.screenRecordingGranted
 
+        // Single unified AX pass over running apps (replaces separate minimized + metadata crawls).
+        let axData = WindowEnumerator.collectBackgroundAXData(
+            includeMinimized: includeMinimized && (runSlowIPC || existingMin.isEmpty),
+            includeTitles: needAXTitles,
+            previousMinimized: includeMinimized ? existingMin : []
+        )
+        let minWindows = axData.minimized
+
+        // Keep browser tabs warm in the background whenever either default display OR the `S`
+        // shortcut is enabled (never prompts for Automation; never wipes warm cache on close).
         var browserTabs = existingTabs
-        if FeaturePreferences.includeBrowserTabsByDefault {
-            if runSlowIPC {
+        if FeaturePreferences.includeBrowserTabsByDefault || FeaturePreferences.browserTabsShortcutEnabled {
+            if runSlowIPC || existingTabs.isEmpty {
                 browserTabs = BrowserTabService.shared.fetchTabs()
+                if !browserTabs.isEmpty {
+                    TabPreviewCache.shared.warmFromDisk(for: browserTabs)
+                }
             }
         } else {
             browserTabs = []
         }
 
-        let axData = WindowEnumerator.fetchBackgroundAXMetadata(allowTitleQueries: runSlowIPC)
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let snap = WindowEnumerator.snapshotDirect(
             cachedMinimized: minWindows,
@@ -196,9 +213,25 @@ final class WindowListCache: @unchecked Sendable {
             _ = IconCache.shared.icon(bundleID: item.bundleID, pid: item.pid)
         }
 
-        if DisplayStyle.current != .iconsOnly && Permissions.screenRecordingGranted {
+        // Keep ScreenCaptureKit SCShareableContent warm for thumbnail modes AND Icons-Only QuickLook.
+        let needsScreenCaptureWarm = DisplayStyle.current != .iconsOnly
+            || AppearancePreferences.autoPreviewOnHold
+            || FeaturePreferences.spaceQuickLookEnabled
+        if needsScreenCaptureWarm && Permissions.screenRecordingGranted {
+            let topWindow = snap.windows.first(where: { $0.id > 0 && $0.browserTab == nil })
+            let style = DisplayStyle.current
+            let size = ThumbnailSize.current
             Task.detached(priority: .utility) {
-                await ThumbnailService.shared.refresh()
+                let ok = await ThumbnailService.shared.refresh()
+                // Proactively pre-capture the frontmost window so switching away yields an instant warm card.
+                if ok, let topWindow, style != .iconsOnly {
+                    let w = min(size.maxWidth, max(size.minWidth, (size.baseHeight * topWindow.aspectRatio).rounded()))
+                    await ThumbnailService.shared.prewarmWindow(
+                        windowID: topWindow.id,
+                        pixelSize: CGSize(width: w * 2, height: size.baseHeight * 2),
+                        tier: .thumbnail
+                    )
+                }
             }
         }
 
@@ -344,6 +377,7 @@ enum WindowEnumerator {
         }
 
         let existingIDs = Set(frontToBack.map { $0.id })
+        SkyLightSpaces.pruneSpacesCache(keeping: existingIDs)
         if UserDefaults.standard.bool(forKey: "TabStation.showMinimized") && !cachedMinimized.isEmpty {
             let filteredMin = cachedMinimized.filter { !existingIDs.contains($0.id) }
             frontToBack.append(contentsOf: filteredMin)
@@ -459,6 +493,11 @@ enum WindowEnumerator {
             }
         }
 
+        // Snapshot MRU ranks once under a single lock instead of O(N log N) lock acquisitions during sort.
+        let mruSnapshot = MRUTracker.shared.snapshotRanks()
+        let windowRanks = mruSnapshot.windows
+        let appRanks = mruSnapshot.apps
+
         // Identify the single currently focused window of `frontPID` so it stays at index 0.
         var frontFocusedID: CGWindowID?
         if frontPID != 0 {
@@ -466,8 +505,8 @@ enum WindowEnumerator {
             if allowFrontAXQuery && frontCandidates.count > 1 {
                 frontFocusedID = sortWindowsByAXOrder(pid: frontPID, windows: frontCandidates).first?.id
             } else if let bestTracked = frontCandidates.max(by: {
-                MRUTracker.shared.rank(for: $0.id) < MRUTracker.shared.rank(for: $1.id)
-            }), MRUTracker.shared.rank(for: bestTracked.id) > 0 {
+                (windowRanks[$0.id] ?? 0) < (windowRanks[$1.id] ?? 0)
+            }), (windowRanks[bestTracked.id] ?? 0) > 0 {
                 frontFocusedID = bestTracked.id
             } else {
                 frontFocusedID = frontCandidates.first?.id
@@ -479,24 +518,24 @@ enum WindowEnumerator {
             let bIsFront = (b.win.id == frontFocusedID)
             if aIsFront != bIsFront { return aIsFront }
 
-            let ra = MRUTracker.shared.rank(for: a.win.id)
-            let rb = MRUTracker.shared.rank(for: b.win.id)
+            let ra = windowRanks[a.win.id] ?? 0
+            let rb = windowRanks[b.win.id] ?? 0
             if ra != rb { return ra > rb }
 
-            let aa = MRUTracker.shared.appRank(for: a.win.pid)
-            let ab = MRUTracker.shared.appRank(for: b.win.pid)
+            let aa = appRanks[a.win.pid] ?? 0
+            let ab = appRanks[b.win.pid] ?? 0
             if aa != ab { return aa > ab }
 
             return a.idx < b.idx
         }.map(\.win)
 
         let sortedDeferred = deferred.sorted { a, b in
-            let ra = MRUTracker.shared.rank(for: a.win.id)
-            let rb = MRUTracker.shared.rank(for: b.win.id)
+            let ra = windowRanks[a.win.id] ?? 0
+            let rb = windowRanks[b.win.id] ?? 0
             if ra != rb { return ra > rb }
 
-            let aa = MRUTracker.shared.appRank(for: a.win.pid)
-            let ab = MRUTracker.shared.appRank(for: b.win.pid)
+            let aa = appRanks[a.win.pid] ?? 0
+            let ab = appRanks[b.win.pid] ?? 0
             if aa != ab { return aa > ab }
 
             return a.idx < b.idx
@@ -569,9 +608,16 @@ enum WindowEnumerator {
         }
     }
 
-    /// Background collector for accessory subroles and missing window titles.
-    static func fetchBackgroundAXMetadata(allowTitleQueries: Bool) -> (subroles: [pid_t: [CGWindowID: String]], titles: [CGWindowID: String]) {
-        guard Permissions.accessibilityGranted else { return ([:], [:]) }
+    /// Single-pass background collector for minimized windows, accessory subroles, and
+    /// fallback AX window titles (only queried when Screen Recording titles are unavailable).
+    static func collectBackgroundAXData(
+        includeMinimized: Bool,
+        includeTitles: Bool,
+        previousMinimized: [WindowInfo]
+    ) -> (minimized: [WindowInfo], subroles: [pid_t: [CGWindowID: String]], titles: [CGWindowID: String]) {
+        guard Permissions.accessibilityGranted else { return ([], [:], [:]) }
+
+        var minimized: [WindowInfo] = includeMinimized ? [] : previousMinimized
         var subroles: [pid_t: [CGWindowID: String]] = [:]
         var titles: [CGWindowID: String] = [:]
         let myPID = ProcessInfo.processInfo.processIdentifier
@@ -579,29 +625,85 @@ enum WindowEnumerator {
         for app in NSWorkspace.shared.runningApplications {
             let pid = app.processIdentifier
             guard pid != myPID, !app.isTerminated,
+                  app.activationPolicy == .regular || app.activationPolicy == .accessory,
                   !WindowQuirksFilter.shouldIgnoreApp(bundleID: app.bundleIdentifier) else { continue }
 
-            if app.activationPolicy == .accessory {
-                subroles[pid] = fetchAXWindowSubroles(pid: pid)
-            } else if allowTitleQueries && app.activationPolicy == .regular {
-                let axApp = AXUIElementCreateApplication(pid)
-                var val: CFTypeRef?
-                if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &val) == .success,
-                   let windows = val as? [AXUIElement] {
-                    for w in windows {
-                        var wNum: CGWindowID = 0
-                        if _AXUIElementGetWindow(w, &wNum) == .success, wNum > 0 {
-                            var titleVal: CFTypeRef?
-                            if AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &titleVal) == .success,
-                               let str = titleVal as? String, !str.isEmpty {
-                                titles[wNum] = str
-                            }
+            let isAccessory = (app.activationPolicy == .accessory)
+            // Skip regular apps completely when we need neither minimized windows nor fallback titles.
+            if !isAccessory && !includeMinimized && !includeTitles {
+                continue
+            }
+
+            let axApp = AXUIElementCreateApplication(pid)
+            var val: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &val) == .success,
+                  let windows = val as? [AXUIElement] else { continue }
+
+            var accessoryMap: [CGWindowID: String] = [:]
+            for axWin in windows {
+                var winID: CGWindowID = 0
+                guard _AXUIElementGetWindow(axWin, &winID) == .success, winID > 0 else { continue }
+
+                var subrole: String = ""
+                if isAccessory {
+                    var subVal: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(axWin, kAXSubroleAttribute as CFString, &subVal)
+                    subrole = (subVal as? String) ?? ""
+                    accessoryMap[winID] = subrole
+                }
+
+                var fetchedTitle: String?
+                if includeTitles && !isAccessory {
+                    var titleVal: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleVal) == .success,
+                       let str = titleVal as? String, !str.isEmpty {
+                        titles[winID] = str
+                        fetchedTitle = str
+                    }
+                }
+
+                if includeMinimized {
+                    var minVal: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minVal) == .success,
+                       (minVal as? NSNumber)?.boolValue == true {
+                        if isAccessory &&
+                            subrole != (kAXStandardWindowSubrole as String) &&
+                            subrole != (kAXDialogSubrole as String) {
+                            continue
                         }
+                        let title: String
+                        if let fetchedTitle {
+                            title = fetchedTitle
+                        } else {
+                            var titleVal: CFTypeRef?
+                            _ = AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleVal)
+                            title = (titleVal as? String) ?? ""
+                        }
+                        minimized.append(WindowInfo(
+                            id: winID,
+                            pid: pid,
+                            ownerName: app.localizedName ?? "",
+                            bundleID: app.bundleIdentifier,
+                            title: title,
+                            bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+                            isMinimized: true
+                        ))
                     }
                 }
             }
+
+            if isAccessory {
+                subroles[pid] = accessoryMap
+            }
         }
-        return (subroles, titles)
+
+        return (minimized, subroles, titles)
+    }
+
+    /// Background collector for accessory subroles and missing window titles.
+    static func fetchBackgroundAXMetadata(allowTitleQueries: Bool) -> (subroles: [pid_t: [CGWindowID: String]], titles: [CGWindowID: String]) {
+        let data = collectBackgroundAXData(includeMinimized: false, includeTitles: allowTitleQueries, previousMinimized: [])
+        return (data.subroles, data.titles)
     }
 
     private static func fetchAXWindowSubroles(pid: pid_t) -> [CGWindowID: String] {

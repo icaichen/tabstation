@@ -3,7 +3,7 @@ import AppKit
 /// Clean, non-overlapping first-launch permissions setup window.
 /// Replaces silent first-launch failure for LSUIElement users and avoids
 /// stacking Accessibility + Screen Recording system prompts simultaneously.
-final class PermissionsOnboardingController: NSWindowController {
+final class PermissionsOnboardingController: NSWindowController, NSWindowDelegate {
 
     private var timer: Timer?
     private var axStatusLabel = NSTextField(labelWithString: "")
@@ -29,6 +29,7 @@ final class PermissionsOnboardingController: NSWindowController {
         window.isReleasedWhenClosed = false
         window.level = .normal
         self.init(window: window)
+        window.delegate = self
 
         NotificationCenter.default.addObserver(
             self,
@@ -67,9 +68,17 @@ final class PermissionsOnboardingController: NSWindowController {
     }
 
     override func close() {
+        stopPolling()
+        super.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        stopPolling()
+    }
+
+    private func stopPolling() {
         timer?.invalidate()
         timer = nil
-        super.close()
     }
 
     // MARK: - UI
@@ -216,13 +225,7 @@ final class PermissionsOnboardingController: NSWindowController {
         statusLabel: NSTextField,
         button: NSButton
     ) -> NSView {
-        let box = NSView()
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 11
-        box.layer?.cornerCurve = .continuous
-        box.layer?.borderWidth = 0.5
-        box.layer?.borderColor = NSColor.separatorColor.cgColor
-        box.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        let box = DynamicCardView(cornerRadius: 11)
         box.translatesAutoresizingMaskIntoConstraints = false
 
         let icon = NSImageView()

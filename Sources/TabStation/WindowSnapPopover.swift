@@ -129,7 +129,8 @@ final class SnapTileView: NSControl {
 final class WindowSnapContentView: NSView {
 
     var onSelectZone: ((WindowGridManager.SnapZone) -> Void)?
-    private let titleLabel = NSTextField(labelWithString: "Window Snapping")
+    private let surfaceView = GlassSurfaceView(cornerRadius: 12)
+    private let titleLabel = NSTextField(labelWithString: L10n.t("Window Snapping", "窗口分屏贴靠"))
 
     init(windowTitle: String) {
         super.init(frame: .zero)
@@ -141,26 +142,17 @@ final class WindowSnapContentView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     private func buildUI(windowTitle: String) {
-        // Frosted HUD Vibrancy
-        let effect = NSVisualEffectView()
-        effect.material = .hudWindow
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 12
-        effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 0.5
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.25).cgColor
-        addSubview(effect)
-        effect.autoresizingMask = [.width, .height]
+        surfaceView.autoresizingMask = [.width, .height]
+        addSubview(surfaceView)
+        surfaceView.applyAppearance()
+        let host = surfaceView.contentContainer
 
-        let titleText = windowTitle.isEmpty ? "Snap Window" : windowTitle
+        let titleText = windowTitle.isEmpty ? L10n.t("Snap Window", "窗口分屏") : windowTitle
         titleLabel.stringValue = titleText
         titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         titleLabel.textColor = .secondaryLabelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.alignment = .center
-        addSubview(titleLabel)
 
         // Section 1: Halves & Full
         let halvesStack = createTilesStack(zones: [
@@ -177,9 +169,9 @@ final class WindowSnapContentView: NSView {
             .topLeftQuarter, .topRightQuarter, .bottomLeftQuarter, .bottomRightQuarter
         ])
 
-        let labelHalves = makeSectionLabel("Halves & Full")
-        let labelThirds = makeSectionLabel("Thirds")
-        let labelQuarters = makeSectionLabel("Corners")
+        let labelHalves = makeSectionLabel(L10n.t("Halves & Full", "二分屏与全屏"))
+        let labelThirds = makeSectionLabel(L10n.t("Thirds", "三分屏"))
+        let labelQuarters = makeSectionLabel(L10n.t("Corners", "四分屏角落"))
 
         let mainStack = NSStackView(views: [
             titleLabel,
@@ -195,7 +187,7 @@ final class WindowSnapContentView: NSView {
         mainStack.spacing = 6
         mainStack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
 
-        addSubview(mainStack)
+        host.addSubview(mainStack)
         mainStack.autoresizingMask = [.width, .height]
     }
 
@@ -256,6 +248,10 @@ final class WindowSnapPanel: NSPanel {
 
     func show(for window: WindowInfo, relativeTo anchorView: NSView, targetScreen: NSScreen? = nil) {
         self.targetWindow = window
+        let targetAppearance = AppearancePreferences.theme.nsAppearance
+        if appearance !== targetAppearance {
+            appearance = targetAppearance
+        }
         let content = WindowSnapContentView(windowTitle: window.title.isEmpty ? window.ownerName : window.title)
         content.onSelectZone = { [weak self] zone in
             guard let self, let win = self.targetWindow else { return }

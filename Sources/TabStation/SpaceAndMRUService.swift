@@ -78,18 +78,50 @@ enum SkyLightSpaces {
         return ids
     }
 
-    /// Returns the list of Space IDs containing `windowID`.
+    private static let spacesCacheLock = NSLock()
+    private static var cachedWindowSpaces: [CGWindowID: [UInt64]] = [:]
+
+    static func invalidateSpacesCache() {
+        spacesCacheLock.lock()
+        cachedWindowSpaces.removeAll(keepingCapacity: true)
+        spacesCacheLock.unlock()
+    }
+
+    static func pruneSpacesCache(keeping validIDs: Set<CGWindowID>) {
+        spacesCacheLock.lock()
+        if cachedWindowSpaces.count > validIDs.count + 16 {
+            cachedWindowSpaces = cachedWindowSpaces.filter { validIDs.contains($0.key) }
+        }
+        spacesCacheLock.unlock()
+    }
+
+    /// Returns the list of Space IDs containing `windowID` (cached between space switches
+    /// to avoid O(N) per-window SkyLight IPC calls on every refresh).
     /// An empty array means the window is an unmapped helper/ghost surface not present in any Space.
     static func spaces(for windowID: CGWindowID) -> [UInt64]? {
         guard let conn = mainConnectionID?(), let copySpaces = copySpacesForWindows else {
             return nil
         }
-        let arr = [NSNumber(value: windowID)] as CFArray
-        guard let unmanaged = copySpaces(conn, allSpacesMask, arr) else {
-            return []
+        spacesCacheLock.lock()
+        if let cached = cachedWindowSpaces[windowID] {
+            spacesCacheLock.unlock()
+            return cached
         }
-        let result = unmanaged.takeRetainedValue() as? [NSNumber] ?? []
-        return result.map { $0.uint64Value }
+        spacesCacheLock.unlock()
+
+        let arr = [NSNumber(value: windowID)] as CFArray
+        let resolved: [UInt64]
+        if let unmanaged = copySpaces(conn, allSpacesMask, arr) {
+            let result = unmanaged.takeRetainedValue() as? [NSNumber] ?? []
+            resolved = result.map { $0.uint64Value }
+        } else {
+            resolved = []
+        }
+
+        spacesCacheLock.lock()
+        cachedWindowSpaces[windowID] = resolved
+        spacesCacheLock.unlock()
+        return resolved
     }
 }
 
@@ -150,12 +182,23 @@ final class MRUTracker: @unchecked Sendable {
         defer { lock.unlock() }
         return appRanks[pid] ?? 0
     }
+
+    /// Captures a consistent snapshot of all window & app ranks under a single lock acquisition
+    /// so sorting never locks/unlocks O(N log N) times.
+    func snapshotRanks() -> (windows: [CGWindowID: UInt64], apps: [pid_t: UInt64]) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (windowRanks, appRanks)
+    }
 }
 
 // MARK: - App Quirks & Ghost Window Filter
 
 /// Filters out system non-window overlays and known weird helper windows from Electron, Java/JetBrains, Finder, etc.
 enum WindowQuirksFilter {
+
+    private static let excludedLock = NSLock()
+    private static var cachedUserExcluded: Set<String>?
 
     private static let systemIgnoredBundleIDs: Set<String> = [
         "com.apple.dock",
@@ -178,11 +221,25 @@ enum WindowQuirksFilter {
 
     static var userExcludedBundleIDs: Set<String> {
         get {
+            excludedLock.lock()
+            if let cached = cachedUserExcluded {
+                excludedLock.unlock()
+                return cached
+            }
+            excludedLock.unlock()
+
             let arr = UserDefaults.standard.stringArray(forKey: "TabStation.excludedBundleIDs") ?? []
-            return Set(arr)
+            let set = Set(arr)
+            excludedLock.lock()
+            cachedUserExcluded = set
+            excludedLock.unlock()
+            return set
         }
         set {
             UserDefaults.standard.set(Array(newValue).sorted(), forKey: "TabStation.excludedBundleIDs")
+            excludedLock.lock()
+            cachedUserExcluded = newValue
+            excludedLock.unlock()
         }
     }
 

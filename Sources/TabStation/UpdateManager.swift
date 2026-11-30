@@ -106,7 +106,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     private var updateWindowController: UpdateWindowController?
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.3"
     }
 
     var autoCheckEnabled: Bool {
@@ -455,12 +455,18 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             || (FileManager.default.fileExists(atPath: targetApp.path) && !FileManager.default.isWritableFile(atPath: targetApp.path))
 
         if needsElevation {
+            func shQuote(_ s: String) -> String {
+                "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            }
+            let targetQ = shQuote(targetApp.path)
+            let backupQ = shQuote(targetApp.path + ".bak")
+            let extractedQ = shQuote(extractedApp.path)
             let shellCmd = """
-            rm -rf '\(targetApp.path).bak' && \
-            ([ ! -d '\(targetApp.path)' ] || mv '\(targetApp.path)' '\(targetApp.path).bak') && \
-            /usr/bin/ditto '\(extractedApp.path)' '\(targetApp.path)' && \
-            (/usr/bin/xattr -dr com.apple.quarantine '\(targetApp.path)' 2>/dev/null || true) && \
-            rm -rf '\(targetApp.path).bak'
+            rm -rf \(backupQ) && \
+            ([ ! -d \(targetQ) ] || mv \(targetQ) \(backupQ)) && \
+            /usr/bin/ditto \(extractedQ) \(targetQ) && \
+            (/usr/bin/xattr -dr com.apple.quarantine \(targetQ) 2>/dev/null || true) && \
+            rm -rf \(backupQ)
             """
             let escaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
             DispatchQueue.main.async { [weak self] in

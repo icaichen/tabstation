@@ -27,7 +27,10 @@ final class SwitcherPanel: NSPanel {
     }
 
     func applyAppearancePreferences() {
-        appearance = AppearancePreferences.theme.nsAppearance
+        let target = AppearancePreferences.theme.nsAppearance
+        if appearance !== target {
+            appearance = target
+        }
     }
 
     /// Deliberately never becomes key: keyboard focus must stay with the app
